@@ -1,34 +1,70 @@
 """
-TrafficGuard AI — Streamlit App
-================================
-GitHub + Streamlit Cloud deployment ready.
+TrafficGuard AI
+---------------
+Inference-only traffic analysis application.
 
-Model classes:
-  model1_vehicle_detection.pt → ['car', 'motorcycle']
-  model2_seatbelt.pt          → ['Seatbelt', 'NoSeatbelt']
-  model3_helmet.pt            → ['LisencePlate', 'Motorcycle', 'WithHelmet', 'WithoutHelmet']
-  model4_license_plate.pt     → ['LisencePlate']   (trained heavily on bikes)
+The checked-in YOLO weights are NOT retrained or modified. The pipeline uses
+the exact class names embedded in those weights:
 
-Pipeline:
-  Image ──► model1 (vehicle detection)
-              ├─ motorcycle ──► model3 (helmet model detects helmet status + plate)
-              │                   WithoutHelmet ──► model4 (plate crop) ──► OCR ──► Violation
-              └─ car ──────► model2 (seatbelt)
-                              NoSeatbelt ──► model4 (plate crop) ──► OCR ──► Violation
-
-Run:  streamlit run app.py
+Model 1: car, motorcycle
+Model 2: Seatbelt, NoSeatbelt
+Model 3: LisencePlate, Motorcycle, WithHelmet, WithoutHelmet
+Model 4: LisencePlate
 """
 
-import streamlit as st
+from pathlib import Path
+import re
+import time
+
 import cv2
 import numpy as np
 from PIL import Image
-import io
-import os
-import time
-import re
+import streamlit as st
 
-# ── Page config (MUST be first Streamlit call) ────────────────────────────────
+
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
+VEHICLE_CAR = "car"
+VEHICLE_MOTORCYCLE = "motorcycle"
+
+SEATBELT_PRESENT = "Seatbelt"
+SEATBELT_ABSENT = "NoSeatbelt"
+
+HELMET_PRESENT = "WithHelmet"
+HELMET_ABSENT = "WithoutHelmet"
+HELMET_MOTORCYCLE = "Motorcycle"
+
+PLATE_CLASS = "LisencePlate"  # exact spelling embedded in the weights
+
+# Internal detection thresholds. These are deliberately lower than the UI
+# decision thresholds so small objects are not discarded prematurely.
+VEHICLE_INTERNAL_CONF = 0.15
+MOTORCYCLE_FALLBACK_CONF = 0.30
+HELMET_INTERNAL_CONF = 0.10
+SEATBELT_INTERNAL_CONF = 0.10
+PLATE_INTERNAL_CONF = 0.10
+
+# Larger inference sizes help small vehicles/heads/plates without retraining.
+VEHICLE_IMGSZ = 960
+HELMET_IMGSZ = 960
+SEATBELT_IMGSZ = 960
+PLATE_IMGSZ = 960
+
+TILE_SIZE = 768
+TILE_OVERLAP = 0.20
+NMS_IOU = 0.50
+
+MAX_FILE_SIZE_MB = 10
+
+
+# ============================================================================
+# PAGE / STYLE
+# ============================================================================
+
 st.set_page_config(
     page_title="TrafficGuard AI",
     page_icon="🚦",
@@ -36,778 +72,1619 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ══════════════════════════════════════════════════════════════════════════════
-# GLOBAL CSS
-# ══════════════════════════════════════════════════════════════════════════════
-st.markdown("""
+st.markdown(
+    """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&family=Exo+2:wght@300;400;600&display=swap');
 
 :root {
-    --bg:    #080b10;
-    --surf:  #0d1117;
-    --card:  #161b22;
-    --bord:  #21262d;
-    --acc:   #f0a500;
-    --red:   #ff4444;
-    --grn:   #00cc66;
-    --text:  #e6edf3;
-    --mute:  #7d8590;
-    --head:  'Rajdhani', sans-serif;
-    --mono:  'Share Tech Mono', monospace;
-    --body:  'Exo 2', sans-serif;
+    --bg:#080b10; --surf:#0d1117; --card:#161b22; --bord:#21262d;
+    --acc:#f0a500; --red:#ff4444; --grn:#00cc66; --blue:#79c0ff;
+    --text:#e6edf3; --mute:#7d8590;
 }
 html, body, [class*="css"] {
-    background: var(--bg) !important;
-    color: var(--text) !important;
-    font-family: var(--body) !important;
+    background:var(--bg)!important; color:var(--text)!important;
+    font-family:'Exo 2',sans-serif!important;
 }
-#MainMenu, footer, header { visibility: hidden; }
-.block-container { padding: 1.5rem 2rem 3rem !important; max-width: 1400px !important; }
-
-/* ─ Hero ─ */
+#MainMenu, footer, header { visibility:hidden; }
+.block-container { padding:1.5rem 2rem 3rem!important; max-width:1450px!important; }
 .hero {
-    background: linear-gradient(135deg,#0d1117 0%,#161b22 50%,#1a1200 100%);
-    border: 1px solid #f0a50030;
-    border-radius: 14px;
-    padding: 2rem 2.5rem;
-    margin-bottom: 2rem;
-    position: relative;
-    overflow: hidden;
-}
-.hero::before {
-    content:'';
-    position:absolute; inset:0;
-    background: repeating-linear-gradient(
-        90deg,transparent,transparent 70px,#f0a5000a 70px,#f0a5000a 71px);
-    pointer-events:none;
+    background:linear-gradient(135deg,#0d1117 0%,#161b22 55%,#1a1200 100%);
+    border:1px solid #f0a50030; border-radius:14px;
+    padding:1.8rem 2.2rem; margin-bottom:1.5rem;
 }
 .hero-title {
-    font-family: var(--head);
-    font-size: 2.8rem; font-weight: 700;
-    letter-spacing: 4px; color: var(--acc);
-    text-transform: uppercase; margin: 0; line-height: 1;
+    font-family:'Rajdhani',sans-serif; color:var(--acc);
+    font-size:2.7rem; font-weight:700; letter-spacing:4px;
 }
-.hero-sub {
-    font-family: var(--mono);
-    font-size: 0.72rem; color: var(--mute);
-    letter-spacing: 2px; margin-top: 0.5rem;
+.hero-sub,.mono {
+    font-family:'Share Tech Mono',monospace; color:var(--mute);
+    font-size:.68rem; letter-spacing:1.5px;
 }
-.hero-pip { display:flex; gap:8px; margin-top:1.1rem; flex-wrap:wrap; }
+.pips { display:flex; gap:7px; flex-wrap:wrap; margin-top:12px; }
 .pip {
-    font-family:var(--mono); font-size:0.62rem;
-    letter-spacing:1px; padding:3px 10px; border-radius:3px; border:1px solid;
+    font-family:'Share Tech Mono',monospace; font-size:.58rem;
+    padding:4px 9px; border:1px solid #f0a50044; border-radius:4px;
+    color:var(--acc);
 }
-.pip-v { color:#7ee787; border-color:#7ee78744; background:#7ee78710; }
-.pip-h { color:#f0a500; border-color:#f0a50044; background:#f0a50010; }
-.pip-s { color:#79c0ff; border-color:#79c0ff44; background:#79c0ff10; }
-.pip-p { color:#d2a8ff; border-color:#d2a8ff44; background:#d2a8ff10; }
-
-/* ─ Section label ─ */
 .slabel {
-    font-family:var(--mono); font-size:0.65rem;
-    letter-spacing:3px; color:var(--acc);
-    text-transform:uppercase;
-    border-left:3px solid var(--acc); padding-left:10px;
-    margin: 1.6rem 0 0.8rem;
+    font-family:'Share Tech Mono',monospace; font-size:.64rem;
+    letter-spacing:3px; color:var(--acc); text-transform:uppercase;
+    border-left:3px solid var(--acc); padding-left:9px;
+    margin:1.4rem 0 .75rem;
 }
-
-/* ─ Upload zone ─ */
-[data-testid="stFileUploader"] {
-    background: var(--card) !important;
-    border: 2px dashed #f0a50040 !important;
-    border-radius: 10px !important;
-}
-
-/* ─ Metric cards ─ */
-.mrow { display:flex; gap:12px; flex-wrap:wrap; margin:1rem 0 1.4rem; }
+.mrow { display:flex; gap:10px; flex-wrap:wrap; }
 .mcard {
-    flex:1; min-width:110px;
+    flex:1; min-width:115px; background:var(--card);
+    border:1px solid var(--bord); border-radius:7px; padding:12px 14px;
+}
+.mnum { font-family:'Rajdhani'; font-size:1.8rem; font-weight:700; }
+.mlbl { font-family:'Share Tech Mono'; color:var(--mute); font-size:.55rem;
+        letter-spacing:1.2px; margin-top:3px; }
+.red .mnum { color:var(--red); } .green .mnum { color:var(--grn); }
+.gold .mnum { color:var(--acc); } .blue .mnum { color:var(--blue); }
+.card {
     background:var(--card); border:1px solid var(--bord);
-    border-radius:8px; padding:14px 16px; position:relative; overflow:hidden;
+    border-radius:8px; padding:14px 16px; margin-bottom:10px;
 }
-.mcard::after {
-    content:''; position:absolute; top:0;left:0;right:0; height:2px;
+.violation { border-left:4px solid var(--red); }
+.compliant { border-left:4px solid var(--grn); }
+.uncertain { border-left:4px solid var(--acc); }
+.card-title { font-family:'Rajdhani'; font-size:1rem; letter-spacing:1px; }
+.redtxt { color:var(--red); } .grntxt { color:var(--grn); }
+.acctxt { color:var(--acc); } .mutetxt { color:var(--mute); }
+.badge {
+    display:inline-block; font-family:'Share Tech Mono'; font-size:.57rem;
+    padding:2px 7px; border-radius:3px; margin-left:5px;
 }
-.mc-red::after  { background:var(--red); }
-.mc-grn::after  { background:var(--grn); }
-.mc-acc::after  { background:var(--acc); }
-.mc-blue::after { background:#79c0ff; }
-.mcard-num {
-    font-family:var(--head); font-size:2rem; font-weight:700; line-height:1;
+.b-red { color:var(--red); border:1px solid #ff444440; background:#ff444415; }
+.b-grn { color:var(--grn); border:1px solid #00cc6630; background:#00cc6615; }
+.b-acc { color:var(--acc); border:1px solid #f0a50033; background:#f0a50012; }
+.b-blue { color:var(--blue); border:1px solid #79c0ff33; background:#79c0ff12; }
+[data-testid="stSidebar"] { background:var(--surf)!important; border-right:1px solid var(--bord)!important; }
+[data-testid="stFileUploader"] {
+    background:var(--card)!important; border:2px dashed #f0a50040!important;
+    border-radius:9px!important;
 }
-.mc-red  .mcard-num { color:var(--red); }
-.mc-grn  .mcard-num { color:var(--grn); }
-.mc-acc  .mcard-num { color:var(--acc); }
-.mc-blue .mcard-num { color:#79c0ff;    }
-.mcard-lbl {
-    font-family:var(--mono); font-size:0.6rem;
-    letter-spacing:1.5px; color:var(--mute); text-transform:uppercase; margin-top:4px;
+div.stButton>button {
+    background:var(--acc)!important; color:#000!important;
+    font-family:'Rajdhani'!important; font-weight:700!important;
+    letter-spacing:2px!important; width:100%;
 }
-
-/* ─ Violation card ─ */
-.vcard {
-    background:var(--card); border:1px solid #ff444430;
-    border-left:4px solid var(--red); border-radius:8px;
-    padding:16px 18px; margin-bottom:14px;
+.status {
+    background:#0d1117; border:1px solid var(--bord); border-radius:7px;
+    padding:10px 14px; font-family:'Share Tech Mono'; font-size:.63rem;
 }
-.vcard-head {
-    font-family:var(--head); font-size:1rem; font-weight:600;
-    color:var(--red); letter-spacing:1px; margin-bottom:8px;
-}
-.vcard-plate {
-    font-family:var(--mono); font-size:1.5rem;
-    color:var(--acc); letter-spacing:4px;
-    background:#f0a50012; border:1px solid #f0a50033;
-    border-radius:6px; padding:6px 16px;
-    display:inline-block; margin:4px 0 8px;
-}
-.vcard-meta { font-family:var(--mono); font-size:0.65rem; color:var(--mute); letter-spacing:1px; }
-.conf-badge {
-    display:inline-block; font-family:var(--mono);
-    font-size:0.62rem; padding:2px 8px; border-radius:3px;
-    letter-spacing:1px; margin-left:6px;
-}
-.cb-red  { background:#ff444420; color:var(--red);  border:1px solid #ff444440; }
-.cb-acc  { background:#f0a50015; color:var(--acc);  border:1px solid #f0a50033; }
-.cb-grn  { background:#00cc6615; color:var(--grn);  border:1px solid #00cc6630; }
-
-/* ─ Compliant card ─ */
-.okcard {
-    background:var(--card); border:1px solid #00cc6625;
-    border-left:4px solid var(--grn); border-radius:8px;
-    padding:14px 18px; margin-bottom:10px;
-}
-.okcard-head { font-family:var(--head); font-size:0.9rem; color:var(--grn); letter-spacing:1px; }
-
-/* ─ Sidebar ─ */
-[data-testid="stSidebar"] { background: var(--surf) !important; border-right: 1px solid var(--bord) !important; }
-.sb-title {
-    font-family:var(--head); font-size:1.1rem; font-weight:700;
-    color:var(--acc); letter-spacing:2px; text-transform:uppercase; margin-bottom:1rem;
-}
-.sb-section {
-    font-family:var(--mono); font-size:0.6rem;
-    letter-spacing:2px; color:var(--mute);
-    text-transform:uppercase; margin: 1.2rem 0 0.5rem;
-}
-.model-row {
-    font-family:var(--mono); font-size:0.65rem; color:var(--text);
-    background:var(--card); border:1px solid var(--bord);
-    border-radius:5px; padding:7px 10px; margin-bottom:6px; letter-spacing:.5px;
-}
-.model-dot {
-    display:inline-block; width:7px;height:7px;
-    border-radius:50%; margin-right:7px; vertical-align:middle;
-}
-
-/* ─ Status log ─ */
-.status-log {
-    background:#0d1117; border:1px solid #21262d;
-    border-radius:8px; padding:12px 16px;
-    font-family:'Share Tech Mono',monospace;
-}
-.status-line { font-size:0.68rem; letter-spacing:1px; color:#7d8590; padding:3px 0; }
-.status-line span { color:#f0a500; }
-
-/* ─ Button ─ */
-div.stButton > button {
-    background: #f0a500 !important; color: #000 !important;
-    font-family: var(--head) !important; font-weight: 700 !important;
-    font-size: 1rem !important; letter-spacing: 2px !important;
-    text-transform: uppercase !important; border: none !important;
-    border-radius: 6px !important; padding: 10px 28px !important;
-    width: 100%;
-}
-div.stButton > button:hover { opacity:.85 !important; }
-hr { border-color: var(--bord) !important; margin: 1.6rem 0 !important; }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# UTILITY FUNCTIONS
-# ══════════════════════════════════════════════════════════════════════════════
+# ============================================================================
+# GENERAL HELPERS
+# ============================================================================
 
-def safe_crop(img: np.ndarray, x1, y1, x2, y2) -> np.ndarray:
-    H, W = img.shape[:2]
-    return img[max(0,int(y1)):min(H,int(y2)), max(0,int(x1)):min(W,int(x2))]
+def safe_crop(img, x1, y1, x2, y2):
+    if img is None or img.size == 0:
+        return np.empty((0, 0, 3), dtype=np.uint8)
+    h, w = img.shape[:2]
+    x1 = max(0, min(w, int(round(x1))))
+    y1 = max(0, min(h, int(round(y1))))
+    x2 = max(0, min(w, int(round(x2))))
+    y2 = max(0, min(h, int(round(y2))))
+    if x2 <= x1 or y2 <= y1:
+        return np.empty((0, 0, 3), dtype=np.uint8)
+    return img[y1:y2, x1:x2]
 
-def run_model(model, img: np.ndarray, conf_thresh: float):
-    results = model.predict(img, conf=conf_thresh, verbose=False)[0]
-    out = []
-    for box in results.boxes:
-        cid   = int(box.cls[0])
-        cname = model.names[cid]
-        conf  = float(box.conf[0])
-        xyxy  = box.xyxy[0].cpu().numpy().tolist()
-        out.append({"class": cname, "conf": round(conf, 3), "box": xyxy})
+
+def box_area(box):
+    x1, y1, x2, y2 = box
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+
+def box_center(box):
+    x1, y1, x2, y2 = box
+    return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+
+
+def intersection_area(a, b):
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[2], b[2])
+    y2 = min(a[3], b[3])
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+
+def iou(a, b):
+    inter = intersection_area(a, b)
+    union = box_area(a) + box_area(b) - inter
+    return inter / union if union else 0.0
+
+
+def nms_by_class(detections, iou_threshold=NMS_IOU):
+    """Class-aware NMS for detections gathered from multiple tiles/views."""
+    kept = []
+    for cls in sorted({d["class"] for d in detections}):
+        cls_dets = sorted(
+            [d for d in detections if d["class"] == cls],
+            key=lambda d: d["conf"],
+            reverse=True,
+        )
+        while cls_dets:
+            best = cls_dets.pop(0)
+            kept.append(best)
+            cls_dets = [
+                d for d in cls_dets
+                if iou(best["box"], d["box"]) < iou_threshold
+            ]
+    return kept
+
+
+def run_model(model, image, conf_thresh, imgsz=None):
+    if image is None or image.size == 0:
+        return []
+
+    kwargs = {"conf": conf_thresh, "verbose": False}
+    if imgsz is not None:
+        kwargs["imgsz"] = imgsz
+
+    result = model.predict(image, **kwargs)[0]
+    names = result.names if hasattr(result, "names") else model.names
+    output = []
+
+    for box in result.boxes:
+        cid = int(box.cls[0])
+        if isinstance(names, dict):
+            cname = names[cid]
+        else:
+            cname = names[cid]
+        output.append({
+            "class": cname,
+            "conf": float(box.conf[0]),
+            "box": box.xyxy[0].cpu().numpy().tolist(),
+        })
+    return output
+
+
+def tile_starts(length, tile_size, overlap):
+    if length <= tile_size:
+        return [0]
+    step = max(1, int(tile_size * (1.0 - overlap)))
+    starts = list(range(0, length - tile_size + 1, step))
+    last = length - tile_size
+    if starts[-1] != last:
+        starts.append(last)
+    return sorted(set(starts))
+
+
+def run_model_tiled(
+    model,
+    image,
+    conf_thresh,
+    imgsz,
+    tile_size=TILE_SIZE,
+    overlap=TILE_OVERLAP,
+    include_full=True,
+):
+    """
+    Run a model on the complete image plus overlapping tiles and remap tile
+    coordinates back into the original image.
+    """
+    h, w = image.shape[:2]
+    detections = []
+
+    if include_full:
+        detections.extend(
+            run_model(model, image, conf_thresh, imgsz=imgsz)
+        )
+
+    xs = tile_starts(w, tile_size, overlap)
+    ys = tile_starts(h, tile_size, overlap)
+
+    for y0 in ys:
+        for x0 in xs:
+            tile = image[
+                y0:min(y0 + tile_size, h),
+                x0:min(x0 + tile_size, w),
+            ]
+            if tile.size == 0:
+                continue
+
+            for det in run_model(
+                model,
+                tile,
+                conf_thresh,
+                imgsz=imgsz,
+            ):
+                x1, y1, x2, y2 = det["box"]
+                det["box"] = [
+                    x1 + x0,
+                    y1 + y0,
+                    x2 + x0,
+                    y2 + y0,
+                ]
+                detections.append(det)
+
+    return nms_by_class(detections)
+
+
+def filter_conf(detections, threshold):
+    return [d for d in detections if d["conf"] >= threshold]
+
+
+def crop_box_with_origin(image, box):
+    x1, y1, x2, y2 = box
+    crop = safe_crop(image, x1, y1, x2, y2)
+    return crop, (max(0, int(x1)), max(0, int(y1)))
+
+
+def remap_detection(det, origin_x, origin_y):
+    out = dict(det)
+    x1, y1, x2, y2 = det["box"]
+    out["box"] = [
+        x1 + origin_x,
+        y1 + origin_y,
+        x2 + origin_x,
+        y2 + origin_y,
+    ]
     return out
 
-def extend_moto_crop(img, box, top_ext_pct=90, side_pct=10, bottom_pct=10):
+
+# ============================================================================
+# VEHICLE DISCOVERY
+# ============================================================================
+
+def same_vehicle(a, b):
     """
-    Extend motorcycle bounding box UPWARD to capture driver + helmet.
-    The rider sits above the bike frame, so the helmet is above y1.
-    A small bottom pad retains the license plate area.
+    More tolerant duplicate test for Model-1 vs Model-3 motorcycle boxes.
+    IoU alone can be low when one model draws a tighter motorcycle box.
     """
-    x1, y1, x2, y2 = box
-    w, h = x2 - x1, y2 - y1
-    new_y1 = y1 - h * top_ext_pct / 100   # ← extend UP for helmet/driver
-    new_y2 = y2 + h * bottom_pct / 100    # small downward pad for plate
-    new_x1 = x1 - w * side_pct / 100
-    new_x2 = x2 + w * side_pct / 100
-    return safe_crop(img, new_x1, new_y1, new_x2, new_y2)
+    if iou(a["box"], b["box"]) >= 0.25:
+        return True
 
-def extend_moto_box(box, img_shape, top_ext_pct=90, side_pct=10, bottom_pct=10):
-    """Return the extended box coords (clamped) for annotation drawing."""
-    H, W = img_shape[:2]
-    x1, y1, x2, y2 = box
-    w, h = x2 - x1, y2 - y1
-    nx1 = max(0, x1 - w * side_pct / 100)
-    ny1 = max(0, y1 - h * top_ext_pct / 100)
-    nx2 = min(W, x2 + w * side_pct / 100)
-    ny2 = min(H, y2 + h * bottom_pct / 100)
-    return [nx1, ny1, nx2, ny2]
+    small = a if box_area(a["box"]) <= box_area(b["box"]) else b
+    large = b if small is a else a
+    small_area = box_area(small["box"])
 
-def extend_car_crop(img, box, side_pct=8, top_pct=8, bottom_pct=20):
+    if small_area <= 0:
+        return False
+
+    contained = intersection_area(
+        small["box"], large["box"]
+    ) / small_area
+
+    scx, scy = box_center(small["box"])
+    lcx, lcy = box_center(large["box"])
+
+    return (
+        contained >= 0.50
+        and abs(scx - lcx) <= max(
+            0.50 * (small["box"][2] - small["box"][0]), 40
+        )
+        and abs(scy - lcy) <= max(
+            0.50 * (small["box"][3] - small["box"][1]), 40
+        )
+    )
+
+
+def discover_vehicles(image, models, vehicle_conf, log_cb):
     """
-    Extend car bounding box with generous padding on all sides.
-    Extra bottom padding captures the license plate which is often
-    at or just below the detected box boundary.
+    Primary vehicle discovery.
+
+    Model 1 is the source for both cars and motorcycles. Because the existing
+    Model 1 can miss small/occluded vehicles, it is run on overlapping tiles.
+    Model 3's existing Motorcycle class is an additional motorcycle fallback.
+
+    A Model-3 motorcycle found inside a Model-1 car crop is also considered;
+    this specifically protects against the observed 'large car box around
+    motorcycle + background car' failure.
     """
+    log_cb("Model 1 full + tiled vehicle detection…", 10)
+
+    model1 = run_model_tiled(
+        models["vehicle"],
+        image,
+        VEHICLE_INTERNAL_CONF,
+        VEHICLE_IMGSZ,
+    )
+
+    primary = filter_conf(model1, vehicle_conf)
+
+    cars = [
+        dict(d, source="model1")
+        for d in primary
+        if d["class"] == VEHICLE_CAR
+    ]
+
+    motos = [
+        dict(d, source="model1")
+        for d in primary
+        if d["class"] == VEHICLE_MOTORCYCLE
+    ]
+
+    log_cb(
+        f"Model 1 accepted → {len(cars)} car(s), {len(motos)} motorcycle(s).",
+        18,
+    )
+
+    log_cb("Model 3 full + tiled motorcycle recovery…", 23)
+
+    model3_all = run_model_tiled(
+        models["helmet"],
+        image,
+        HELMET_INTERNAL_CONF,
+        HELMET_IMGSZ,
+    )
+
+    model3_motos = [
+        d for d in model3_all
+        if d["class"] == HELMET_MOTORCYCLE
+        and d["conf"] >= MOTORCYCLE_FALLBACK_CONF
+    ]
+
+    recovered = 0
+    for d in model3_motos:
+        candidate = {
+            "class": VEHICLE_MOTORCYCLE,
+            "conf": d["conf"],
+            "box": d["box"],
+            "source": "model3_fallback",
+        }
+        if not any(same_vehicle(candidate, existing) for existing in motos):
+            motos.append(candidate)
+            recovered += 1
+
+    # Targeted Model-3 check inside each Model-1 car box. This catches the
+    # specific failure mode visible in the user's rainy-image test.
+    targeted_recovered = 0
+    for car in list(cars):
+        car_crop, origin = crop_box_with_origin(image, car["box"])
+        if car_crop.size == 0:
+            continue
+
+        local = run_model(
+            models["helmet"],
+            car_crop,
+            HELMET_INTERNAL_CONF,
+            imgsz=HELMET_IMGSZ,
+        )
+
+        for det in local:
+            if (
+                det["class"] != HELMET_MOTORCYCLE
+                or det["conf"] < MOTORCYCLE_FALLBACK_CONF
+            ):
+                continue
+
+            candidate = remap_detection(det, origin[0], origin[1])
+            candidate = {
+                "class": VEHICLE_MOTORCYCLE,
+                "conf": candidate["conf"],
+                "box": candidate["box"],
+                "source": "model3_car_crop_fallback",
+            }
+
+            if not any(same_vehicle(candidate, existing) for existing in motos):
+                motos.append(candidate)
+                targeted_recovered += 1
+
+    # De-duplicate motorcycles after combining sources.
+    motos = nms_by_class(motos, iou_threshold=0.35)
+
+    # Suppress a car only when there is strong geometric evidence that it is
+    # actually a motorcycle-containing/mixed false box. We do NOT suppress
+    # every overlapping car, because legitimate traffic can overlap.
+    kept_cars = []
+    suppressed = 0
+
+    for car in cars:
+        car_area = box_area(car["box"])
+        suspicious = False
+
+        for moto in motos:
+            moto_area = box_area(moto["box"])
+            if car_area <= 0 or moto_area <= 0:
+                continue
+
+            overlap_on_car = (
+                intersection_area(car["box"], moto["box"]) / car_area
+            )
+            overlap_on_moto = (
+                intersection_area(car["box"], moto["box"]) / moto_area
+            )
+
+            # Also consider a generous rider/motorcycle region.
+            mx1, my1, mx2, my2 = moto["box"]
+            mw = mx2 - mx1
+            mh = my2 - my1
+            expanded_moto = [
+                mx1 - 0.20 * mw,
+                my1 - 0.80 * mh,
+                mx2 + 0.20 * mw,
+                my2 + 0.15 * mh,
+            ]
+            car_center = box_center(car["box"])
+            center_in_expanded = (
+                expanded_moto[0] <= car_center[0] <= expanded_moto[2]
+                and expanded_moto[1] <= car_center[1] <= expanded_moto[3]
+            )
+
+            if (
+                overlap_on_car >= 0.18
+                and overlap_on_moto >= 0.20
+                and car_area >= moto_area * 1.20
+            ) or (
+                center_in_expanded
+                and overlap_on_moto >= 0.25
+                and car_area >= moto_area * 1.20
+            ):
+                suspicious = True
+                break
+
+        if suspicious:
+            suppressed += 1
+        else:
+            kept_cars.append(car)
+
+    cars = kept_cars
+
+    log_cb(
+        f"Final vehicles → {len(cars)} car(s), {len(motos)} motorcycle(s).",
+        30,
+    )
+
+    if recovered or targeted_recovered:
+        log_cb(
+            f"Motorcycle recovery → {recovered + targeted_recovered} added.",
+            32,
+        )
+
+    if suppressed:
+        log_cb(
+            f"Removed {suppressed} mixed/false car box(es) overlapping "
+            f"motorcycle detections.",
+            34,
+        )
+
+    return cars, motos, model3_all
+
+
+# ============================================================================
+# VEHICLE-SPECIFIC ANALYSIS
+# ============================================================================
+
+def extend_moto_box(box, image_shape, top_pct=100, side_pct=12, bottom_pct=15):
+    h, w = image_shape[:2]
     x1, y1, x2, y2 = box
-    w, h = x2 - x1, y2 - y1
-    new_x1 = x1 - w * side_pct / 100
-    new_y1 = y1 - h * top_pct / 100
-    new_x2 = x2 + w * side_pct / 100
-    new_y2 = y2 + h * bottom_pct / 100
-    return safe_crop(img, new_x1, new_y1, new_x2, new_y2)
+    bw, bh = x2 - x1, y2 - y1
+    return [
+        max(0, x1 - bw * side_pct / 100),
+        max(0, y1 - bh * top_pct / 100),
+        min(w, x2 + bw * side_pct / 100),
+        min(h, y2 + bh * bottom_pct / 100),
+    ]
 
-def extend_car_box(box, img_shape, side_pct=8, top_pct=8, bottom_pct=20):
-    """Return extended car box coords (clamped) for annotation drawing."""
-    H, W = img_shape[:2]
+
+def extend_car_box(box, image_shape, side_pct=8, top_pct=8, bottom_pct=20):
+    h, w = image_shape[:2]
     x1, y1, x2, y2 = box
-    w, h = x2 - x1, y2 - y1
-    nx1 = max(0, x1 - w * side_pct / 100)
-    ny1 = max(0, y1 - h * top_pct / 100)
-    nx2 = min(W, x2 + w * side_pct / 100)
-    ny2 = min(H, y2 + h * bottom_pct / 100)
-    return [nx1, ny1, nx2, ny2]
+    bw, bh = x2 - x1, y2 - y1
+    return [
+        max(0, x1 - bw * side_pct / 100),
+        max(0, y1 - bh * top_pct / 100),
+        min(w, x2 + bw * side_pct / 100),
+        min(h, y2 + bh * bottom_pct / 100),
+    ]
 
-def clean_plate_text(raw: str) -> str:
-    txt = re.sub(r"[^A-Z0-9\- ]", "", raw.upper()).strip()
-    return re.sub(r"\s+", " ", txt) or "UNREADABLE"
 
-def ocr_plate(reader, crop: np.ndarray):
-    """Returns (plate_text, ocr_confidence)"""
-    if crop is None or crop.size == 0:
-        return "UNREADABLE", 0.0
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    scale = max(1, 180 // max(gray.shape[0], 1))
-    if scale > 1:
-        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
-    gray  = clahe.apply(gray)
-    _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    res   = reader.readtext(th, detail=1, paragraph=False,
-                            allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- ")
-    if not res:
-        res = reader.readtext(crop, detail=1, paragraph=False)
-    if not res:
-        return "UNREADABLE", 0.0
-    res_sorted = sorted(res, key=lambda r: r[0][0][0])
-    text = " ".join(r[1] for r in res_sorted)
-    conf = float(np.mean([r[2] for r in res_sorted]))
-    return clean_plate_text(text), round(conf, 3)
+def decide_status(crop_dets, full_dets, region, positive, negative, threshold):
+    """
+    Decision rule for occupant status.
 
-def conf_badge_class(val):
-    if val >= 0.65: return "cb-grn"
-    if val >= 0.40: return "cb-acc"
-    return "cb-red"
+    A detected negative class above threshold wins over positive because one
+    unhelmeted rider/passenger or one missing seatbelt is sufficient for a
+    vehicle-level violation. If neither class is strong enough, status is
+    uncertain rather than being guessed.
+    """
+    candidates = []
 
-def draw_boxes(img: np.ndarray, detections: list, color_map: dict) -> np.ndarray:
-    out = img.copy()
+    for d in crop_dets:
+        if d["class"] in {positive, negative}:
+            candidates.append(d)
+
+    for d in detections_in_region(full_dets, region, {positive, negative}):
+        candidates.append(d)
+
+    negatives = [
+        d for d in candidates
+        if d["class"] == negative and d["conf"] >= threshold
+    ]
+    positives = [
+        d for d in candidates
+        if d["class"] == positive and d["conf"] >= threshold
+    ]
+
+    if negatives:
+        best = max(negatives, key=lambda d: d["conf"])
+        return "violation", best
+
+    if positives:
+        best = max(positives, key=lambda d: d["conf"])
+        return "compliant", best
+
+    best_any = max(candidates, key=lambda d: d["conf"]) if candidates else None
+    return "uncertain", best_any
+
+
+def detections_in_region(detections, region, class_names):
+    x1, y1, x2, y2 = region
+    result = []
     for d in detections:
-        x1,y1,x2,y2 = [int(v) for v in d["box"]]
-        color = color_map.get(d["class"], (180, 180, 180))
-        cv2.rectangle(out, (x1,y1), (x2,y2), color, 2)
-        label = f"{d['class']}  {d['conf']:.2f}"
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_DUPLEX, 0.55, 1)
-        cv2.rectangle(out, (x1, y1-th-8), (x1+tw+6, y1), color, -1)
-        cv2.putText(out, label, (x1+3, y1-4),
-                    cv2.FONT_HERSHEY_DUPLEX, 0.55, (0,0,0), 1)
-    return out
-
-def np_to_pil(img: np.ndarray) -> Image.Image:
-    return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        if d["class"] not in class_names:
+            continue
+        cx, cy = box_center(d["box"])
+        if x1 <= cx <= x2 and y1 <= cy <= y2:
+            result.append(d)
+    return result
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# CACHED MODEL + OCR LOADING
-# ══════════════════════════════════════════════════════════════════════════════
+def plate_views(image, vehicle_crop, vehicle_box):
+    """Return multiple views for the existing one-class plate detector."""
+    views = []
 
-@st.cache_resource(show_spinner=False)
-def load_models_cached():
-    from ultralytics import YOLO
+    if vehicle_crop is not None and vehicle_crop.size:
+        h, w = vehicle_crop.shape[:2]
+        views.append(("expanded", vehicle_crop))
+
+        lower = vehicle_crop[int(h * 0.35):, :]
+        if lower.size:
+            views.append(("lower", lower))
+
+        bottom = vehicle_crop[int(h * 0.55):, :]
+        if bottom.size:
+            views.append(("bottom", bottom))
+
+        center = vehicle_crop[
+            int(h * 0.20):int(h * 0.95),
+            int(w * 0.05):int(w * 0.95),
+        ]
+        if center.size:
+            views.append(("center", center))
+
+    original = safe_crop(image, *vehicle_box)
+    if original.size:
+        views.append(("original_box", original))
+
+    return views
+
+
+def detect_plate_multiview(
+    model,
+    image,
+    vehicle_crop,
+    vehicle_box,
+    decision_threshold,
+):
+    """
+    Detect the existing LisencePlate class from several vehicle views.
+
+    Returns:
+        plate_crop, accepted_confidence, best_candidate_confidence, source
+    """
+    candidates = []
+
+    for view_name, view in plate_views(
+        image, vehicle_crop, vehicle_box
+    ):
+        detections = run_model(
+            model,
+            view,
+            PLATE_INTERNAL_CONF,
+            imgsz=PLATE_IMGSZ,
+        )
+
+        for d in detections:
+            if d["class"] != PLATE_CLASS:
+                continue
+
+            candidate_crop = safe_crop(view, *d["box"])
+            if candidate_crop.size == 0:
+                continue
+
+            candidates.append({
+                "crop": candidate_crop,
+                "conf": d["conf"],
+                "source": view_name,
+            })
+
+    if not candidates:
+        return None, 0.0, 0.0, None
+
+    best = max(candidates, key=lambda x: x["conf"])
+
+    if best["conf"] < decision_threshold:
+        return None, 0.0, best["conf"], best["source"]
+
+    return (
+        best["crop"],
+        best["conf"],
+        best["conf"],
+        best["source"],
+    )
+
+
+def clean_plate_text(raw):
+    text = re.sub(r"[^A-Z0-9\- ]", "", str(raw).upper())
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def ocr_plate(reader, crop):
+    if crop is None or crop.size == 0:
+        return "", 0.0
+
+    variants = []
+
+    original = crop
+    variants.append(("original", original))
+
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    scale = max(2, min(6, int(240 / max(1, gray.shape[0]))))
+    enlarged = cv2.resize(
+        gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+    )
+
+    clahe = cv2.createCLAHE(
+        clipLimit=2.5,
+        tileGridSize=(4, 4),
+    )
+    enhanced = clahe.apply(enlarged)
+    variants.append(("clahe", enhanced))
+
+    _, otsu = cv2.threshold(
+        enhanced, 0, 255,
+        cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+    )
+    variants.append(("otsu", otsu))
+
+    adaptive = cv2.adaptiveThreshold(
+        enhanced,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        31,
+        7,
+    )
+    variants.append(("adaptive", adaptive))
+
+    best_text = ""
+    best_conf = 0.0
+
+    for _, variant in variants:
+        try:
+            results = reader.readtext(
+                variant,
+                detail=1,
+                paragraph=False,
+                allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-",
+            )
+        except Exception:
+            continue
+
+        if not results:
+            continue
+
+        parts = []
+        scores = []
+
+        for item in results:
+            if len(item) < 3:
+                continue
+            text = clean_plate_text(item[1])
+            if text:
+                parts.append(text)
+                scores.append(float(item[2]))
+
+        if not parts:
+            continue
+
+        text = " ".join(parts)
+        confidence = float(np.mean(scores))
+
+        if confidence > best_conf:
+            best_text = text
+            best_conf = confidence
+
+    return best_text, round(best_conf, 3)
+
+
+def analyze_plate(models, reader, image, vehicle_crop, vehicle_box, threshold):
+    """
+    Analyze a plate for EVERY detected vehicle, not only violations.
+    """
+    crop, accepted_conf, candidate_conf, source = detect_plate_multiview(
+        models["plate"],
+        image,
+        vehicle_crop,
+        vehicle_box,
+        threshold,
+    )
+
+    # Model 3's plate class can provide an additional motorcycle plate source.
+    # This is handled separately in run_pipeline because Model 3 crop detections
+    # are already available there.
+
+    if crop is None:
+        if candidate_conf > 0:
+            return {
+                "plate_text": "LOW CONFIDENCE",
+                "plate_model_conf": candidate_conf,
+                "ocr_conf": 0.0,
+                "plate_source": source,
+                "plate_crop_bgr": None,
+            }
+        return {
+            "plate_text": "NOT DETECTED",
+            "plate_model_conf": 0.0,
+            "ocr_conf": 0.0,
+            "plate_source": None,
+            "plate_crop_bgr": None,
+        }
+
+    text, ocr_conf = ocr_plate(reader, crop)
+
     return {
-        "vehicle":  YOLO("model1_vehicle_detection.pt"),
-        "seatbelt": YOLO("model2_seatbelt.pt"),
-        "helmet":   YOLO("model3_helmet.pt"),
-        "plate":    YOLO("model4_license_plate.pt"),
+        "plate_text": text if text else "UNREADABLE",
+        "plate_model_conf": accepted_conf,
+        "ocr_conf": ocr_conf,
+        "plate_source": source,
+        "plate_crop_bgr": crop,
     }
 
+
+def analyze_seatbelt(model, car_crop, image, car_region, threshold):
+    views = []
+    if car_crop is not None and car_crop.size:
+        h, w = car_crop.shape[:2]
+        views.append(car_crop)
+        cabin = car_crop[
+            int(h * 0.05):int(h * 0.70),
+            int(w * 0.05):int(w * 0.95),
+        ]
+        if cabin.size:
+            views.append(cabin)
+
+        center = car_crop[
+            int(h * 0.15):int(h * 0.85),
+            int(w * 0.10):int(w * 0.90),
+        ]
+        if center.size:
+            views.append(center)
+
+    local = []
+    for view in views:
+        local.extend(
+            run_model(
+                model,
+                view,
+                SEATBELT_INTERNAL_CONF,
+                imgsz=SEATBELT_IMGSZ,
+            )
+        )
+
+    status, best = decide_status(
+        local,
+        [],
+        car_region,
+        SEATBELT_PRESENT,
+        SEATBELT_ABSENT,
+        threshold,
+    )
+
+    return status, best
+
+
+def analyze_helmet(
+    model,
+    motorcycle_crop,
+    image,
+    motorcycle_region,
+    full_model3_dets,
+    threshold,
+):
+    local = run_model(
+        model,
+        motorcycle_crop,
+        HELMET_INTERNAL_CONF,
+        imgsz=HELMET_IMGSZ,
+    )
+
+    status, best = decide_status(
+        local,
+        full_model3_dets,
+        motorcycle_region,
+        HELMET_PRESENT,
+        HELMET_ABSENT,
+        threshold,
+    )
+
+    return status, best, local
+
+
+# ============================================================================
+# PIPELINE
+# ============================================================================
+
+def run_pipeline(
+    image,
+    models,
+    reader,
+    conf,
+    moto_ext_pct,
+    log_cb,
+):
+    """
+    Complete vehicle-by-vehicle pipeline.
+
+    Every discovered vehicle receives:
+      - vehicle type + confidence
+      - helmet OR seatbelt analysis
+      - license-plate analysis
+      - OCR result when a plate is detected
+
+    Violations are derived from the vehicle records. There is no shortcut
+    that treats a missing detector result as a violation.
+    """
+    cars, motos, model3_full = discover_vehicles(
+        image,
+        models,
+        conf["vehicle"],
+        log_cb,
+    )
+
+    records = []
+    annotation = []
+
+    # ------------------------------------------------------------------
+    # Motorcycles
+    # ------------------------------------------------------------------
+    for index, moto in enumerate(motos, start=1):
+        log_cb(
+            f"Motorcycle {index}/{len(motos)} → helmet analysis…",
+            35,
+        )
+
+        region = extend_moto_box(
+            moto["box"],
+            image.shape,
+            top_pct=moto_ext_pct,
+        )
+        crop = safe_crop(image, *region)
+
+        if crop.size == 0:
+            helmet_status = "uncertain"
+            helmet_det = None
+            local_helmet = []
+        else:
+            helmet_status, helmet_det, local_helmet = analyze_helmet(
+                models["helmet"],
+                crop,
+                image,
+                region,
+                model3_full,
+                conf["helmet"],
+            )
+
+        if helmet_det:
+            log_cb(
+                f"  Helmet → {helmet_det['class']}="
+                f"{helmet_det['conf']:.3f}",
+                40,
+            )
+        else:
+            log_cb("  Helmet → no accepted status", 40)
+
+        # Plate detection for EVERY motorcycle.
+        plate = analyze_plate(
+            models,
+            reader,
+            image,
+            crop,
+            region,
+            conf["plate"],
+        )
+
+        # Also use Model 3's LisencePlate result from the motorcycle crop.
+        model3_plates = [
+            d for d in local_helmet
+            if d["class"] == PLATE_CLASS
+        ]
+        if model3_plates:
+            best3 = max(model3_plates, key=lambda d: d["conf"])
+            crop3 = safe_crop(crop, *best3["box"])
+            if (
+                crop3.size
+                and best3["conf"] >= conf["plate"]
+                and best3["conf"] > plate["plate_model_conf"]
+            ):
+                text3, ocr3 = ocr_plate(reader, crop3)
+                plate = {
+                    "plate_text": text3 if text3 else "UNREADABLE",
+                    "plate_model_conf": best3["conf"],
+                    "ocr_conf": ocr3,
+                    "plate_source": "model3",
+                    "plate_crop_bgr": crop3,
+                }
+
+        if helmet_status == "violation":
+            status_text = "❌ No Helmet"
+            violation = "No Helmet"
+        elif helmet_status == "compliant":
+            status_text = "✅ Helmet Present"
+            violation = None
+        else:
+            status_text = "❓ Helmet Uncertain"
+            violation = None
+
+        record = {
+            "index": len(records) + 1,
+            "type": "Motorcycle",
+            "source": moto.get("source", "model1"),
+            "veh_conf": moto["conf"],
+            "box": moto["box"],
+            "status": status_text,
+            "status_conf": helmet_det["conf"] if helmet_det else 0.0,
+            "violation": violation,
+            **plate,
+            "vehicle_crop_bgr": crop,
+        }
+        records.append(record)
+
+        annotation.append({
+            "class": (
+                "NO HELMET"
+                if violation
+                else "HELMET OK"
+                if helmet_status == "compliant"
+                else "UNCERTAIN"
+            ),
+            "conf": (
+                helmet_det["conf"]
+                if helmet_det
+                else moto["conf"]
+            ),
+            "box": region,
+        })
+
+    # ------------------------------------------------------------------
+    # Cars
+    # ------------------------------------------------------------------
+    for index, car in enumerate(cars, start=1):
+        log_cb(
+            f"Car {index}/{len(cars)} → seatbelt analysis…",
+            55,
+        )
+
+        region = extend_car_box(
+            car["box"],
+            image.shape,
+        )
+        crop = safe_crop(image, *region)
+
+        if crop.size == 0:
+            seatbelt_status = "uncertain"
+            seatbelt_det = None
+        else:
+            seatbelt_status, seatbelt_det = analyze_seatbelt(
+                models["seatbelt"],
+                crop,
+                image,
+                region,
+                conf["seatbelt"],
+            )
+
+        if seatbelt_det:
+            log_cb(
+                f"  Seatbelt → {seatbelt_det['class']}="
+                f"{seatbelt_det['conf']:.3f}",
+                60,
+            )
+        else:
+            log_cb("  Seatbelt → no accepted status", 60)
+
+        # Plate detection for EVERY car.
+        plate = analyze_plate(
+            models,
+            reader,
+            image,
+            crop,
+            region,
+            conf["plate"],
+        )
+
+        if seatbelt_status == "violation":
+            status_text = "❌ No Seatbelt"
+            violation = "No Seatbelt"
+        elif seatbelt_status == "compliant":
+            status_text = "✅ Seatbelt Present"
+            violation = None
+        else:
+            status_text = "❓ Seatbelt Uncertain"
+            violation = None
+
+        record = {
+            "index": len(records) + 1,
+            "type": "Car",
+            "source": car.get("source", "model1"),
+            "veh_conf": car["conf"],
+            "box": car["box"],
+            "status": status_text,
+            "status_conf": seatbelt_det["conf"] if seatbelt_det else 0.0,
+            "violation": violation,
+            **plate,
+            "vehicle_crop_bgr": crop,
+        }
+        records.append(record)
+
+        annotation.append({
+            "class": (
+                "NO SEATBELT"
+                if violation
+                else "SEATBELT OK"
+                if seatbelt_status == "compliant"
+                else "UNCERTAIN"
+            ),
+            "conf": (
+                seatbelt_det["conf"]
+                if seatbelt_det
+                else car["conf"]
+            ),
+            "box": region,
+        })
+
+    violations = [r for r in records if r["violation"]]
+    compliant = [
+        r for r in records
+        if r["violation"] is None
+        and (
+            "Present" in r["status"]
+        )
+    ]
+    uncertain = [
+        r for r in records
+        if r["violation"] is None
+        and "Uncertain" in r["status"]
+    ]
+
+    annotated = draw_boxes(image, annotation)
+
+    log_cb(
+        f"Analysis complete → {len(records)} vehicle(s), "
+        f"{len(violations)} violation(s).",
+        100,
+    )
+
+    return records, violations, compliant, uncertain, annotated
+
+
+# ============================================================================
+# ANNOTATION / MODEL LOADING
+# ============================================================================
+
+def draw_boxes(image, detections):
+    out = image.copy()
+    h, w = out.shape[:2]
+
+    colors = {
+        "NO HELMET": (0, 60, 255),
+        "NO SEATBELT": (0, 60, 255),
+        "HELMET OK": (0, 200, 80),
+        "SEATBELT OK": (0, 200, 80),
+        "UNCERTAIN": (0, 165, 255),
+    }
+
+    for d in detections:
+        x1, y1, x2, y2 = [int(round(v)) for v in d["box"]]
+        x1, x2 = sorted((max(0, min(w - 1, x1)), max(0, min(w - 1, x2))))
+        y1, y2 = sorted((max(0, min(h - 1, y1)), max(0, min(h - 1, y2))))
+
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        color = colors.get(d["class"], (180, 180, 180))
+        cv2.rectangle(out, (x1, y1), (x2, y2), color, 3)
+
+        label = f"{d['class']} {d['conf']:.2f}"
+        (tw, th), _ = cv2.getTextSize(
+            label,
+            cv2.FONT_HERSHEY_DUPLEX,
+            0.65,
+            1,
+        )
+
+        if y1 >= th + 10:
+            by1, by2 = y1 - th - 10, y1
+            ty = y1 - 5
+        else:
+            by1, by2 = y1, min(h - 1, y1 + th + 10)
+            ty = min(h - 5, y1 + th + 5)
+
+        bx2 = min(w - 1, x1 + tw + 8)
+        cv2.rectangle(out, (x1, by1), (bx2, by2), color, -1)
+        cv2.putText(
+            out,
+            label,
+            (x1 + 4, ty),
+            cv2.FONT_HERSHEY_DUPLEX,
+            0.65,
+            (0, 0, 0),
+            1,
+            cv2.LINE_AA,
+        )
+
+    return out
+
+
+def validate_models(models):
+    expected = {
+        "vehicle": {"car", "motorcycle"},
+        "seatbelt": {"Seatbelt", "NoSeatbelt"},
+        "helmet": {
+            "LisencePlate",
+            "Motorcycle",
+            "WithHelmet",
+            "WithoutHelmet",
+        },
+        "plate": {"LisencePlate"},
+    }
+
+    errors = []
+    for key, required in expected.items():
+        names = models[key].names
+        actual = set(names.values()) if isinstance(names, dict) else set(names)
+        missing = required - actual
+        if missing:
+            errors.append(
+                f"{key}: missing {sorted(missing)}; found {sorted(actual)}"
+            )
+
+    if errors:
+        raise RuntimeError(
+            "Model/application class mismatch.\n" + "\n".join(errors)
+        )
+
+
 @st.cache_resource(show_spinner=False)
-def load_ocr_cached():
+def load_models():
+    from ultralytics import YOLO
+
+    paths = {
+        "vehicle": BASE_DIR / "model1_vehicle_detection.pt",
+        "seatbelt": BASE_DIR / "model2_seatbelt.pt",
+        "helmet": BASE_DIR / "model3_helmet.pt",
+        "plate": BASE_DIR / "model4_license_plate.pt",
+    }
+
+    missing = [str(p) for p in paths.values() if not p.exists()]
+    if missing:
+        raise FileNotFoundError(
+            "Missing model file(s):\n" + "\n".join(missing)
+        )
+
+    models = {key: YOLO(str(path)) for key, path in paths.items()}
+    validate_models(models)
+    return models
+
+
+@st.cache_resource(show_spinner=False)
+def load_ocr():
     import easyocr
     return easyocr.Reader(["en"], gpu=False)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# PIPELINE
-# ══════════════════════════════════════════════════════════════════════════════
-
-def run_pipeline(img_bgr, models, reader, conf, moto_ext_pct, log_cb):
-    violations     = []
-    clean_vehicles = []
-    anno_boxes     = []   # for annotated output image
-
-    # ── Step 1 : vehicle detection ────────────────────────────────────────
-    log_cb("Running vehicle detection (model1)…", 10)
-    veh_dets = run_model(models["vehicle"], img_bgr, conf["vehicle"])
-    motos = [d for d in veh_dets if d["class"] == "motorcycle"]
-    cars  = [d for d in veh_dets if d["class"] == "car"]
-    log_cb(f"Detected → {len(motos)} motorcycle(s), {len(cars)} car(s)", 20)
-
-    # ── Step 2a : motorcycles ─────────────────────────────────────────────
-    for idx, moto in enumerate(motos):
-        log_cb(f"Motorcycle {idx+1}/{len(motos)} → helmet model (model3)…", 30)
-        crop = extend_moto_crop(img_bgr, moto["box"],
-                                top_ext_pct=moto_ext_pct, side_pct=8, bottom_pct=10)
-        ext_box = extend_moto_box(moto["box"], img_bgr.shape,
-                                  top_ext_pct=moto_ext_pct, side_pct=8, bottom_pct=10)
-        if crop.size == 0: continue
-
-        h_dets    = run_model(models["helmet"], crop, conf["helmet"])
-        h_classes = [d["class"] for d in h_dets]
-
-        has_helmet = "WithHelmet"    in h_classes
-        no_helmet  = "WithoutHelmet" in h_classes
-
-        base = {"type": "Motorcycle", "veh_conf": moto["conf"], "box": moto["box"]}
-
-        if no_helmet:
-            log_cb("  ⚠ WithoutHelmet → plate detection (model4)…", 50)
-
-            # Plates from helmet model itself
-            plates_h3 = [d for d in h_dets if d["class"] == "LisencePlate"]
-            # Always also run dedicated plate model (trained on bikes primarily)
-            p_dets    = run_model(models["plate"], crop, conf["plate"])
-            plates_m4 = [d for d in p_dets if d["class"] == "LisencePlate"]
-
-            # Prefer best confidence among both sources
-            all_plates = plates_h3 + plates_m4
-            plate_crop_bgr, plate_model_conf = None, 0.0
-            if all_plates:
-                best = max(all_plates, key=lambda d: d["conf"])
-                plate_crop_bgr  = safe_crop(crop, *best["box"])
-                plate_model_conf = best["conf"]
-
-            plate_text, ocr_conf = ocr_plate(reader, plate_crop_bgr)
-
-            no_h_det = next(d for d in h_dets if d["class"] == "WithoutHelmet")
-            violations.append({
-                **base,
-                "violation":        "No Helmet",
-                "viol_conf":        no_h_det["conf"],
-                "plate_text":       plate_text,
-                "ocr_conf":         ocr_conf,
-                "plate_model_conf": plate_model_conf,
-                "crop_bgr":         crop,
-                "plate_crop_bgr":   plate_crop_bgr,
-            })
-            anno_boxes.append({"class":"NO HELMET","conf":moto["conf"],"box":ext_box})
-
-        elif has_helmet:
-            clean_vehicles.append({**base, "status": "✅ Helmet Present"})
-            anno_boxes.append({"class":"HELMET OK","conf":moto["conf"],"box":ext_box})
-        else:
-            clean_vehicles.append({**base, "status": "❓ Helmet Uncertain"})
-            anno_boxes.append({"class":"UNCERTAIN","conf":moto["conf"],"box":ext_box})
-
-    # ── Step 2b : cars ────────────────────────────────────────────────────
-    for idx, car in enumerate(cars):
-        log_cb(f"Car {idx+1}/{len(cars)} → seatbelt model (model2)…", 60)
-        crop = extend_car_crop(img_bgr, car["box"], side_pct=8, top_pct=8, bottom_pct=12)
-        ext_box = extend_car_box(car["box"], img_bgr.shape, side_pct=8, top_pct=8, bottom_pct=12)
-        if crop.size == 0: continue
-
-        sb_dets   = run_model(models["seatbelt"], crop, conf["seatbelt"])
-        sb_classes = [d["class"] for d in sb_dets]
-
-        has_belt = "Seatbelt"   in sb_classes
-        no_belt  = "NoSeatbelt" in sb_classes
-
-        base = {"type": "Car", "veh_conf": car["conf"], "box": car["box"]}
-
-        if no_belt:
-            log_cb("  ⚠ NoSeatbelt → plate detection (model4)…", 75)
-
-            p_dets   = run_model(models["plate"], crop, conf["plate"])
-            plates   = [d for d in p_dets if d["class"] == "LisencePlate"]
-            plate_crop_bgr, plate_model_conf = None, 0.0
-            if plates:
-                best = max(plates, key=lambda d: d["conf"])
-                plate_crop_bgr   = safe_crop(crop, *best["box"])
-                plate_model_conf = best["conf"]
-
-            plate_text, ocr_conf = ocr_plate(reader, plate_crop_bgr)
-            no_sb_det = next(d for d in sb_dets if d["class"] == "NoSeatbelt")
-
-            violations.append({
-                **base,
-                "violation":        "No Seatbelt",
-                "viol_conf":        no_sb_det["conf"],
-                "plate_text":       plate_text,
-                "ocr_conf":         ocr_conf,
-                "plate_model_conf": plate_model_conf,
-                "crop_bgr":         crop,
-                "plate_crop_bgr":   plate_crop_bgr,
-            })
-            anno_boxes.append({"class":"NO SEATBELT","conf":car["conf"],"box":ext_box})
-
-        elif has_belt:
-            clean_vehicles.append({**base, "status": "✅ Seatbelt Present"})
-            anno_boxes.append({"class":"SEATBELT OK","conf":car["conf"],"box":ext_box})
-        else:
-            clean_vehicles.append({**base, "status": "❓ Seatbelt Uncertain"})
-            anno_boxes.append({"class":"UNCERTAIN","conf":car["conf"],"box":ext_box})
-
-    # ── Annotate main image ───────────────────────────────────────────────
-    COLOR_MAP = {
-        "NO HELMET":   (0,  60, 255),
-        "NO SEATBELT": (0,  60, 255),
-        "HELMET OK":   (0, 200,  80),
-        "SEATBELT OK": (0, 200,  80),
-        "UNCERTAIN":   (0, 165, 255),
-    }
-    annotated = draw_boxes(img_bgr, anno_boxes, COLOR_MAP)
-    log_cb("Pipeline complete.", 100)
-    return violations, clean_vehicles, annotated
+def pil_image(bgr):
+    return Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SIDEBAR
-# ══════════════════════════════════════════════════════════════════════════════
+def badge_class(confidence):
+    if confidence >= 0.65:
+        return "b-grn"
+    if confidence >= 0.40:
+        return "b-acc"
+    return "b-red"
+
+
+# ============================================================================
+# UI
+# ============================================================================
 
 with st.sidebar:
-    st.markdown('<div class="sb-title">⚙ CONFIG</div>', unsafe_allow_html=True)
-
-    st.markdown('<div class="sb-section">Confidence Thresholds</div>', unsafe_allow_html=True)
-    c_v = st.slider("Vehicle (model1)",  0.20, 0.90, 0.40, 0.05)
-    c_h = st.slider("Helmet  (model3)",  0.20, 0.90, 0.40, 0.05)
-    c_s = st.slider("Seatbelt (model2)", 0.20, 0.90, 0.40, 0.05)
-    c_p = st.slider("Plate   (model4)",  0.15, 0.90, 0.35, 0.05)
-
-    st.markdown('<div class="sb-section">Motorcycle Crop</div>', unsafe_allow_html=True)
-    moto_ext = st.slider(
-        "Height extension ABOVE box (%)", 20, 120, 60, 5,
-        help="Adds extra height ABOVE the detected motorcycle box to capture the rider's helmet and head."
+    st.markdown(
+        '<div class="hero-title" style="font-size:1.3rem">⚙ CONFIG</div>',
+        unsafe_allow_html=True,
     )
 
-    st.markdown('<div class="sb-section">Loaded Models</div>', unsafe_allow_html=True)
-    for dot, name, classes in [
-        ("#7ee787", "model1_vehicle_detection", "car · motorcycle"),
-        ("#f0a500", "model3_helmet",            "LisencePlate · Motorcycle\nWithHelmet · WithoutHelmet"),
-        ("#79c0ff", "model2_seatbelt",           "Seatbelt · NoSeatbelt"),
-        ("#d2a8ff", "model4_license_plate",      "LisencePlate"),
-    ]:
-        st.markdown(
-            f'<div class="model-row">'
-            f'<span class="model-dot" style="background:{dot}"></span>'
-            f'<b>{name}.pt</b><br>'
-            f'<span style="color:#7d8590;font-size:0.58rem">{classes}</span>'
-            f'</div>',
-            unsafe_allow_html=True)
+    st.markdown(
+        '<div class="mono">DECISION THRESHOLDS</div>',
+        unsafe_allow_html=True,
+    )
+
+    vehicle_conf = st.slider(
+        "Vehicle (Model 1)",
+        0.20, 0.90, 0.40, 0.05,
+        help="Minimum accepted confidence for Model 1 vehicle detections.",
+    )
+
+    helmet_conf = st.slider(
+        "Helmet (Model 3)",
+        0.10, 0.90, 0.25, 0.05,
+        help="Minimum accepted WithHelmet/WithoutHelmet confidence.",
+    )
+
+    seatbelt_conf = st.slider(
+        "Seatbelt (Model 2)",
+        0.10, 0.90, 0.25, 0.05,
+        help="Minimum accepted Seatbelt/NoSeatbelt confidence.",
+    )
+
+    plate_conf = st.slider(
+        "Plate (Model 4)",
+        0.10, 0.90, 0.25, 0.05,
+        help="Minimum accepted LisencePlate confidence.",
+    )
+
+    moto_ext = st.slider(
+        "Motorcycle rider extension (%)",
+        60, 180, 100, 10,
+        help="Extra area above the motorcycle box for rider/helmet analysis.",
+    )
 
     st.markdown("---")
     st.markdown(
-        '<div style="font-family:\'Share Tech Mono\',monospace;font-size:0.6rem;'
-        'color:#7d8590;letter-spacing:1px">TrafficGuard AI</div>',
-        unsafe_allow_html=True)
+        '<div class="mono">EXISTING CHECKPOINT CLASSES</div>',
+        unsafe_allow_html=True,
+    )
 
-conf_dict = {"vehicle": c_v, "helmet": c_h, "seatbelt": c_s, "plate": c_p}
+    for label, classes in [
+        ("Model 1", "car · motorcycle"),
+        ("Model 2", "Seatbelt · NoSeatbelt"),
+        ("Model 3", "LisencePlate · Motorcycle · WithHelmet · WithoutHelmet"),
+        ("Model 4", "LisencePlate"),
+    ]:
+        st.markdown(
+            f'<div class="card" style="padding:8px 10px">'
+            f'<div class="mono" style="color:#e6edf3">{label}</div>'
+            f'<div class="mono" style="font-size:.55rem">{classes}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
 
+conf = {
+    "vehicle": vehicle_conf,
+    "helmet": helmet_conf,
+    "seatbelt": seatbelt_conf,
+    "plate": plate_conf,
+}
 
-# ══════════════════════════════════════════════════════════════════════════════
-# HERO BANNER
-# ══════════════════════════════════════════════════════════════════════════════
-
-st.markdown("""
+st.markdown(
+    """
 <div class="hero">
   <div class="hero-title">🚦 TrafficGuard AI</div>
-  <div class="hero-sub">AUTOMATED TRAFFIC VIOLATION DETECTION SYSTEM</div>
-  <div class="hero-pip">
-    <span class="pip pip-v">MODEL 1 · VEHICLE DETECTION</span>
-    <span class="pip pip-h">MODEL 3 · HELMET + PLATE</span>
-    <span class="pip pip-s">MODEL 2 · SEATBELT</span>
-    <span class="pip pip-p">MODEL 4 · LICENSE PLATE</span>
+  <div class="hero-sub">MULTI-STAGE TRAFFIC VIOLATION ANALYSIS · EXISTING WEIGHTS · NO RETRAINING</div>
+  <div class="pips">
+    <span class="pip">MODEL 1 · VEHICLE</span>
+    <span class="pip">MODEL 3 · HELMET + MOTORCYCLE</span>
+    <span class="pip">MODEL 2 · SEATBELT</span>
+    <span class="pip">MODEL 4 · LICENSE PLATE</span>
+    <span class="pip">EASYOCR · OCR</span>
   </div>
 </div>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
+st.markdown(
+    '<div class="slabel">📤 Upload Traffic Image</div>',
+    unsafe_allow_html=True,
+)
 
-# ══════════════════════════════════════════════════════════════════════════════
-# FILE UPLOAD
-# ══════════════════════════════════════════════════════════════════════════════
-
-st.markdown('<div class="slabel">📤 Upload Traffic Image</div>', unsafe_allow_html=True)
 uploaded = st.file_uploader(
-    "", type=["jpg", "jpeg", "png", "bmp", "webp"],
-    label_visibility="collapsed"
+    "Traffic image",
+    type=["jpg", "jpeg", "png", "bmp", "webp"],
 )
 
 if uploaded is None:
-    st.markdown("""
-    <div style="text-align:center;padding:4rem;
-    font-family:'Share Tech Mono',monospace;font-size:0.75rem;
-    color:#7d8590;letter-spacing:2px;
-    border:1px dashed #21262d;border-radius:10px;margin-top:1rem">
-        UPLOAD A TRAFFIC IMAGE TO BEGIN ANALYSIS
-    </div>""", unsafe_allow_html=True)
+    st.info("Upload a traffic image to begin analysis.")
     st.stop()
 
-# ── Decode image ───────────────────────────────────────────────────────────────
-file_bytes = np.frombuffer(uploaded.read(), np.uint8)
-img_bgr    = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-H, W       = img_bgr.shape[:2]
-
-# ── Preview + run button ───────────────────────────────────────────────────────
-col_prev, col_ctrl = st.columns([1.7, 1], gap="large")
-with col_prev:
-    st.markdown('<div class="slabel">🖼 Input Image</div>', unsafe_allow_html=True)
-    st.image(np_to_pil(img_bgr), use_container_width=True)
-
-with col_ctrl:
-    st.markdown('<div class="slabel">📋 Image Details</div>', unsafe_allow_html=True)
-    st.markdown(f"""
-    <div style="font-family:'Share Tech Mono',monospace;font-size:0.7rem;
-    color:#7d8590;line-height:2.4">
-    FILENAME &nbsp;&nbsp;→ <span style="color:#e6edf3">{uploaded.name}</span><br>
-    RESOLUTION → <span style="color:#e6edf3">{W} × {H} px</span><br>
-    SIZE &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;→ <span style="color:#e6edf3">{len(file_bytes)//1024} KB</span>
-    </div>
-    """, unsafe_allow_html=True)
-    st.markdown('<div style="margin-top:1.8rem"></div>', unsafe_allow_html=True)
-    run_btn = st.button("▶  RUN ANALYSIS")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# ANALYSIS
-# ══════════════════════════════════════════════════════════════════════════════
-
-if not run_btn:
+if uploaded.size > MAX_FILE_SIZE_MB * 1024 * 1024:
+    st.error(
+        f"Image exceeds the {MAX_FILE_SIZE_MB} MB upload limit."
+    )
     st.stop()
 
-# ── Status display ─────────────────────────────────────────────────────────────
-progress   = st.progress(0)
+raw = np.frombuffer(uploaded.getvalue(), dtype=np.uint8)
+image_bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+
+if image_bgr is None:
+    st.error("The uploaded file could not be decoded as an image.")
+    st.stop()
+
+h, w = image_bgr.shape[:2]
+
+left, right = st.columns([1.7, 1])
+with left:
+    st.markdown(
+        '<div class="slabel">🖼 Input Image</div>',
+        unsafe_allow_html=True,
+    )
+    st.image(pil_image(image_bgr), use_container_width=True)
+
+with right:
+    st.markdown(
+        '<div class="slabel">📋 Image Details</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f"""
+<div class="mono">
+FILE → {uploaded.name}<br>
+RESOLUTION → {w} × {h}px<br>
+SIZE → {uploaded.size / 1024:.1f} KB
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("<br>", unsafe_allow_html=True)
+    run_button = st.button("▶ RUN ANALYSIS")
+
+if not run_button:
+    st.stop()
+
+progress = st.progress(0)
 status_box = st.empty()
-log_lines  = []
+logs = []
 
-def log_cb(msg: str, pct: int):
-    log_lines.append(msg)
-    lines_html = "".join(
-        f'<div class="status-line">›&nbsp;<span>{l}</span></div>'
-        for l in log_lines[-7:]
+
+def log_cb(message, percent):
+    logs.append(message)
+    html = "".join(
+        f'<div style="padding:2px 0">› {line}</div>'
+        for line in logs[-8:]
     )
     status_box.markdown(
-        f'<div class="status-log">{lines_html}</div>',
-        unsafe_allow_html=True)
-    progress.progress(pct)
+        f'<div class="status">{html}</div>',
+        unsafe_allow_html=True,
+    )
+    progress.progress(max(0, min(100, percent)))
 
-# ── Load models ────────────────────────────────────────────────────────────────
-log_cb("Loading YOLO models…", 3)
+
 try:
-    models = load_models_cached()
-    log_cb("Loading EasyOCR engine…", 6)
-    reader = load_ocr_cached()
-except Exception as e:
-    st.error(f"❌ Model loading failed: {e}")
+    log_cb("Loading existing YOLO weights…", 2)
+    models = load_models()
+
+    log_cb("Loading EasyOCR…", 5)
+    reader = load_ocr()
+
+    start = time.time()
+
+    records, violations, compliant, uncertain, annotated = run_pipeline(
+        image_bgr,
+        models,
+        reader,
+        conf,
+        moto_ext,
+        log_cb,
+    )
+
+    elapsed = round(time.time() - start, 2)
+
+except Exception as exc:
+    progress.empty()
+    status_box.empty()
+    st.error(f"Analysis failed: {exc}")
+    st.exception(exc)
     st.stop()
 
-# ── Run pipeline ───────────────────────────────────────────────────────────────
-t0 = time.time()
-violations, clean_vehicles, annotated = run_pipeline(
-    img_bgr, models, reader, conf_dict, moto_ext, log_cb)
-elapsed = round(time.time() - t0, 2)
-
-status_box.empty()
 progress.empty()
+status_box.empty()
 
-# ══════════════════════════════════════════════════════════════════════════════
+# ============================================================================
 # RESULTS
-# ══════════════════════════════════════════════════════════════════════════════
+# ============================================================================
 
 st.markdown("---")
+st.markdown(
+    '<div class="slabel">📊 Analysis Summary</div>',
+    unsafe_allow_html=True,
+)
 
-# ── Summary metrics ────────────────────────────────────────────────────────────
-st.markdown('<div class="slabel">📊 Analysis Summary</div>', unsafe_allow_html=True)
+no_helmet = sum(
+    1 for r in violations if r["violation"] == "No Helmet"
+)
+no_seatbelt = sum(
+    1 for r in violations if r["violation"] == "No Seatbelt"
+)
 
-n_total = len(violations) + len(clean_vehicles)
-n_nh    = sum(1 for v in violations if "Helmet"   in v["violation"])
-n_ns    = sum(1 for v in violations if "Seatbelt" in v["violation"])
-
-st.markdown(f"""
+st.markdown(
+    f"""
 <div class="mrow">
-  <div class="mcard mc-acc">
-    <div class="mcard-num">{n_total}</div>
-    <div class="mcard-lbl">Vehicles Detected</div>
+  <div class="mcard gold"><div class="mnum">{len(records)}</div><div class="mlbl">VEHICLES DETECTED</div></div>
+  <div class="mcard red"><div class="mnum">{len(violations)}</div><div class="mlbl">VIOLATIONS FOUND</div></div>
+  <div class="mcard green"><div class="mnum">{len(compliant)}</div><div class="mlbl">COMPLIANT</div></div>
+  <div class="mcard gold"><div class="mnum">{len(uncertain)}</div><div class="mlbl">UNCERTAIN</div></div>
+  <div class="mcard blue"><div class="mnum">{no_helmet}</div><div class="mlbl">NO HELMET</div></div>
+  <div class="mcard red"><div class="mnum">{no_seatbelt}</div><div class="mlbl">NO SEATBELT</div></div>
+  <div class="mcard gold"><div class="mnum">{elapsed}s</div><div class="mlbl">PIPELINE TIME</div></div>
+</div>
+""",
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    '<div class="slabel">🖼 Annotated Detection Result</div>',
+    unsafe_allow_html=True,
+)
+st.image(pil_image(annotated), use_container_width=True)
+
+# ============================================================================
+# PER-VEHICLE ANALYSIS
+# ============================================================================
+
+st.markdown(
+    '<div class="slabel">🔎 Vehicle-by-Vehicle Analysis</div>',
+    unsafe_allow_html=True,
+)
+
+if not records:
+    st.warning(
+        "No supported vehicle was accepted by Model 1 or the motorcycle "
+        "fallback. The application does not invent vehicle detections."
+    )
+
+for r in records:
+    icon = "🏍️" if r["type"] == "Motorcycle" else "🚗"
+    status = r["status"]
+    border_class = (
+        "violation" if r["violation"]
+        else "compliant" if "Present" in status
+        else "uncertain"
+    )
+
+    plate = r["plate_text"]
+    plate_conf = r["plate_model_conf"]
+    ocr_conf = r["ocr_conf"]
+
+    st.markdown(
+        f"""
+<div class="card {border_class}">
+  <div class="card-title">
+    {icon} VEHICLE #{r['index']} · {r['type'].upper()}
+    <span class="badge {badge_class(r['veh_conf'])}">VEH {r['veh_conf']:.3f}</span>
+    <span class="badge {badge_class(r['status_conf'])}">STATUS {r['status_conf']:.3f}</span>
   </div>
-  <div class="mcard mc-red">
-    <div class="mcard-num">{len(violations)}</div>
-    <div class="mcard-lbl">Violations Found</div>
-  </div>
-  <div class="mcard mc-grn">
-    <div class="mcard-num">{len(clean_vehicles)}</div>
-    <div class="mcard-lbl">Compliant</div>
-  </div>
-  <div class="mcard mc-blue">
-    <div class="mcard-num">{n_nh}</div>
-    <div class="mcard-lbl">No Helmet</div>
-  </div>
-  <div class="mcard mc-red">
-    <div class="mcard-num">{n_ns}</div>
-    <div class="mcard-lbl">No Seatbelt</div>
-  </div>
-  <div class="mcard mc-acc">
-    <div class="mcard-num">{elapsed}s</div>
-    <div class="mcard-lbl">Inference Time</div>
+  <div class="mono" style="margin-top:8px">
+    STATUS → <span style="color:#e6edf3">{status}</span><br>
+    LICENSE PLATE → <span style="color:#f0a500">{plate}</span><br>
+    PLATE MODEL CONF → {plate_conf:.3f} &nbsp;·&nbsp;
+    OCR CONF → {ocr_conf:.3f} &nbsp;·&nbsp;
+    PLATE SOURCE → {r.get('plate_source') or 'none'}
   </div>
 </div>
-""", unsafe_allow_html=True)
+""",
+        unsafe_allow_html=True,
+    )
 
-# ── Annotated image ────────────────────────────────────────────────────────────
-st.markdown('<div class="slabel">🖼 Annotated Detection Result</div>', unsafe_allow_html=True)
-st.image(np_to_pil(annotated), use_container_width=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        st.caption(
+            f"Vehicle crop · {r['type']} · source: {r['source']}"
+        )
+        if r["vehicle_crop_bgr"] is not None and r["vehicle_crop_bgr"].size:
+            st.image(
+                pil_image(r["vehicle_crop_bgr"]),
+                use_container_width=True,
+            )
+    with c2:
+        st.caption("License plate crop")
+        if r["plate_crop_bgr"] is not None and r["plate_crop_bgr"].size:
+            st.image(
+                pil_image(r["plate_crop_bgr"]),
+                use_container_width=True,
+            )
+        else:
+            st.caption(
+                "No accepted license-plate crop. "
+                "This is different from OCR failure."
+            )
 
-# ══════════════════════════════════════════════════════════════════════════════
+# ============================================================================
 # VIOLATION RECORDS
-# ══════════════════════════════════════════════════════════════════════════════
+# ============================================================================
 
-st.markdown('<div class="slabel">🚨 Violation Records</div>', unsafe_allow_html=True)
+st.markdown(
+    '<div class="slabel">🚨 Violation Records</div>',
+    unsafe_allow_html=True,
+)
 
 if not violations:
-    st.markdown("""
-    <div class="okcard">
-      <div class="okcard-head">✅ No violations detected — all vehicles are compliant.</div>
-    </div>""", unsafe_allow_html=True)
+    st.markdown(
+        '<div class="card compliant"><div class="card-title grntxt">'
+        '✅ No accepted violations detected.</div>'
+        '<div class="mono" style="margin-top:5px">'
+        'Vehicles with insufficient helmet/seatbelt evidence remain marked '
+        'Uncertain rather than being treated as compliant violations.</div></div>',
+        unsafe_allow_html=True,
+    )
 else:
-    for i, v in enumerate(violations):
+    for v in violations:
         icon = "🏍️" if v["type"] == "Motorcycle" else "🚗"
-        vc, pc, oc = v["viol_conf"], v["plate_model_conf"], v["ocr_conf"]
+        st.markdown(
+            f"""
+<div class="card violation">
+  <div class="card-title redtxt">
+    {icon} VEHICLE #{v['index']} — {v['violation'].upper()}
+    <span class="badge {badge_class(v['status_conf'])}">STATUS {v['status_conf']:.3f}</span>
+    <span class="badge {badge_class(v['veh_conf'])}">VEH {v['veh_conf']:.3f}</span>
+  </div>
+  <div class="mono" style="margin-top:7px">
+    LICENSE PLATE → <span style="color:#f0a500">{v['plate_text']}</span><br>
+    PLATE MODEL CONF → {v['plate_model_conf']:.3f}
+    &nbsp;·&nbsp; OCR CONF → {v['ocr_conf']:.3f}
+  </div>
+</div>
+""",
+            unsafe_allow_html=True,
+        )
 
-        st.markdown(f"""
-        <div class="vcard">
-          <div class="vcard-head">
-            {icon} VIOLATION #{i+1} — {v['violation'].upper()}
-            <span class="conf-badge {conf_badge_class(vc)}">VIOL CONF {vc:.3f}</span>
-            <span class="conf-badge cb-acc">VEH CONF {v['veh_conf']:.3f}</span>
-          </div>
-          <div style="margin-bottom:4px;font-family:'Share Tech Mono',monospace;
-          font-size:0.65rem;color:#7d8590;letter-spacing:1px">LICENSE PLATE</div>
-          <div class="vcard-plate">{v['plate_text']}</div>
-          <div class="vcard-meta" style="margin-top:8px">
-            PLATE MODEL CONF:
-              <span class="conf-badge {conf_badge_class(pc)}">{pc:.3f}</span>
-            &nbsp;·&nbsp;
-            OCR CONF:
-              <span class="conf-badge {conf_badge_class(oc)}">{oc:.3f}</span>
-            &nbsp;·&nbsp;
-            TYPE: {v['type'].upper()}
-          </div>
-        </div>
-        """, unsafe_allow_html=True)
+# ============================================================================
+# REPORT
+# ============================================================================
 
-        c1, c2 = st.columns(2, gap="small")
-        with c1:
-            st.caption(f"Extended vehicle crop — {v['type']} (driver/helmet included)")
-            # Draw the extended box outline on the crop itself for clarity
-            crop_vis = v["crop_bgr"].copy()
-            ch, cw = crop_vis.shape[:2]
-            cv2.rectangle(crop_vis, (2, 2), (cw-2, ch-2), (0, 200, 255), 2)
-            st.image(np_to_pil(crop_vis), use_container_width=True)
-        with c2:
-            if v["plate_crop_bgr"] is not None and v["plate_crop_bgr"].size > 0:
-                st.caption(f"License plate crop · Plate: {v['plate_text']} · OCR conf: {oc:.3f}")
-                st.image(np_to_pil(v["plate_crop_bgr"]), use_container_width=True)
-            else:
-                st.caption("License plate not detected")
-                st.markdown("""
-                <div style="background:#161b22;border:1px dashed #21262d;border-radius:6px;
-                padding:2.5rem;text-align:center;font-family:'Share Tech Mono',monospace;
-                font-size:0.65rem;color:#7d8590;letter-spacing:1px">
-                PLATE NOT DETECTED<br>
-                <span style="font-size:0.55rem">Try lowering the plate confidence threshold</span>
-                </div>""", unsafe_allow_html=True)
-
-        if i < len(violations) - 1:
-            st.markdown("---")
-
-# ══════════════════════════════════════════════════════════════════════════════
-# COMPLIANT VEHICLES
-# ══════════════════════════════════════════════════════════════════════════════
-
-if clean_vehicles:
-    st.markdown('<div class="slabel">✅ Compliant Vehicles</div>', unsafe_allow_html=True)
-    for cv_ in clean_vehicles:
-        icon = "🏍️" if cv_["type"] == "Motorcycle" else "🚗"
-        st.markdown(f"""
-        <div class="okcard">
-          <div class="okcard-head">
-            {icon} {cv_['type']} — {cv_['status']}
-            <span class="conf-badge cb-grn" style="margin-left:8px">
-              CONF {cv_['veh_conf']:.3f}
-            </span>
-          </div>
-        </div>""", unsafe_allow_html=True)
-
-# ══════════════════════════════════════════════════════════════════════════════
-# DOWNLOAD REPORT
-# ══════════════════════════════════════════════════════════════════════════════
-
-st.markdown('<div class="slabel">💾 Export Report</div>', unsafe_allow_html=True)
+st.markdown(
+    '<div class="slabel">📄 Download Report</div>',
+    unsafe_allow_html=True,
+)
 
 report = [
-    "=" * 55,
-    "   TrafficGuard AI — Violation Report",
-    "=" * 55,
-    f"  File       : {uploaded.name}",
-    f"  Resolution : {W} x {H} px",
-    f"  Inference  : {elapsed} s",
-    f"  Vehicles   : {n_total}",
-    f"  Violations : {len(violations)}",
-    f"  Compliant  : {len(clean_vehicles)}",
+    "TRAFFICGUARD AI — VEHICLE ANALYSIS REPORT",
+    "=" * 65,
+    f"Image: {uploaded.name}",
+    f"Resolution: {w} x {h}",
+    f"Pipeline time: {elapsed} s",
+    "",
+    f"Vehicles detected: {len(records)}",
+    f"Violations: {len(violations)}",
+    f"Compliant: {len(compliant)}",
+    f"Uncertain: {len(uncertain)}",
     "",
 ]
-for i, v in enumerate(violations):
-    report += [
-        f"  {'─'*50}",
-        f"  VIOLATION #{i+1}",
-        f"    Type              : {v['type']}",
-        f"    Offence           : {v['violation']}",
-        f"    Violation Conf    : {v['viol_conf']:.3f}",
-        f"    Vehicle Conf      : {v['veh_conf']:.3f}",
-        f"    License Plate     : {v['plate_text']}",
-        f"    Plate Model Conf  : {v['plate_model_conf']:.3f}",
-        f"    OCR Confidence    : {v['ocr_conf']:.3f}",
-        "",
-    ]
-if not violations:
-    report.append("  No violations detected.")
-report.append("=" * 55)
+
+for r in records:
+    report.extend([
+        "-" * 65,
+        f"Vehicle #{r['index']}: {r['type']}",
+        f"Detection confidence: {r['veh_conf']:.3f}",
+        f"Status: {r['status']}",
+        f"Status confidence: {r['status_conf']:.3f}",
+        f"Violation: {r['violation'] or 'None'}",
+        f"License plate: {r['plate_text']}",
+        f"Plate model confidence: {r['plate_model_conf']:.3f}",
+        f"OCR confidence: {r['ocr_conf']:.3f}",
+        f"Plate source: {r.get('plate_source') or 'none'}",
+    ])
+
+safe_name = re.sub(
+    r"[^A-Za-z0-9_-]+",
+    "_",
+    Path(uploaded.name).stem,
+)
 
 st.download_button(
-    label="⬇  Download Violation Report (.txt)",
+    "⬇ Download Vehicle Analysis Report (.txt)",
     data="\n".join(report),
-    file_name=f"violations_{uploaded.name.rsplit('.', 1)[0]}.txt",
+    file_name=f"traffic_report_{safe_name}.txt",
     mime="text/plain",
 )

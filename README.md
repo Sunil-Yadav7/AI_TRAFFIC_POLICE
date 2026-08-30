@@ -1,214 +1,683 @@
-# Traffic Violation Detection System
+# 🚦 AI Traffic Police
 
-**Automated Traffic Violation Detection System**
+An AI-powered traffic monitoring application that uses computer vision to
+detect vehicles and analyze selected traffic-safety violations from images.
 
-> An end-to-end computer vision pipeline that detects helmet and seatbelt violations from traffic images, identifies license plates, and generates downloadable violation reports — all in a real-time Streamlit web app.
+The application combines multiple YOLO models with EasyOCR to perform:
 
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-Streamlit-FF4B4B?logo=streamlit)](https://traffic-guard-ai-cmuwavclgnb4egireb6cl5.streamlit.app/)
+- Car and motorcycle detection
+- Helmet-status analysis for motorcycles
+- Seatbelt-status analysis for cars
+- License-plate detection
+- License-plate OCR
+- Vehicle-level violation analysis
+- Annotated image generation
+- Downloadable violation reports
 
----
-
-## Overview
-
-TrafficGuard AI is a four-model deep learning pipeline designed for automated traffic law enforcement. Given a single traffic image, the system:
-
-1. Detects all vehicles (cars and motorcycles) in the frame
-2. Checks motorcycles for helmet compliance
-3. Checks cars for seatbelt compliance
-4. Detects and crops the license plate of any violating vehicle
-5. Reads the plate text using OCR
-6. Displays structured violation records with confidence scores and a downloadable report
+The application is implemented with **Streamlit** and is designed to run with
+the existing trained YOLO weights included with the project.
 
 ---
 
-## Detection Pipeline
+## 📌 Project Overview
 
+AI Traffic Police uses a multi-stage computer-vision pipeline rather than
+trying to perform every task with a single model.
+
+For each uploaded traffic image, the application:
+
+1. Detects cars and motorcycles.
+2. Associates each detected vehicle with the appropriate downstream model.
+3. Checks motorcycle helmet status.
+4. Checks car seatbelt status.
+5. Detects the vehicle's license plate.
+6. Runs OCR on the detected plate.
+7. Generates a vehicle-by-vehicle analysis.
+8. Highlights detected vehicles and violations in the output image.
+9. Generates a downloadable text report.
+
+---
+
+## 🧠 System Pipeline
+
+```text
+                         INPUT TRAFFIC IMAGE
+                                  │
+                                  ▼
+                    ┌─────────────────────────┐
+                    │ Model 1                 │
+                    │ Vehicle Detection       │
+                    │                         │
+                    │ car / motorcycle        │
+                    └────────────┬────────────┘
+                                 │
+                    ┌────────────┴────────────┐
+                    │                         │
+                    ▼                         ▼
+                 MOTORCYCLE                  CAR
+                    │                         │
+                    ▼                         ▼
+          ┌─────────────────┐       ┌─────────────────┐
+          │ Model 3         │       │ Model 2         │
+          │ Helmet Analysis │       │ Seatbelt        │
+          │                 │       │ Analysis        │
+          │ WithHelmet      │       │ Seatbelt        │
+          │ WithoutHelmet   │       │ NoSeatbelt      │
+          └────────┬────────┘       └────────┬────────┘
+                   │                         │
+                   └────────────┬────────────┘
+                                │
+                                ▼
+                    ┌─────────────────────────┐
+                    │ License Plate Detection │
+                    │ Model 4 + Model 3       │
+                    └────────────┬────────────┘
+                                 │
+                                 ▼
+                         ┌───────────────┐
+                         │    EasyOCR    │
+                         │ Plate Reading │
+                         └───────┬───────┘
+                                 │
+                                 ▼
+                    ┌─────────────────────────┐
+                    │ Vehicle-Level Analysis  │
+                    │                         │
+                    │ • Vehicle type          │
+                    │ • Detection confidence  │
+                    │ • Helmet / seatbelt     │
+                    │ • Violation status      │
+                    │ • License plate         │
+                    │ • OCR result             │
+                    └─────────────────────────┘
 ```
-Image ──► Model 1: Vehicle Detection
-            ├─ motorcycle ──► Model 3: Helmet Detection
-            │                   WithoutHelmet ──► Model 4: License Plate ──► EasyOCR ──► Violation Record
-            │                   WithHelmet    ──► ✅ Compliant
-            └─ car ──────► Model 2: Seatbelt Detection
-                              NoSeatbelt ──► Model 4: License Plate ──► EasyOCR ──► Violation Record
-                              Seatbelt   ──► ✅ Compliant
+
+### Vehicle detection
+
+Model 1 is the primary vehicle detector. The application can use full-image
+and tiled inference to improve detection of smaller vehicles. Duplicate
+detections are merged before downstream processing.
+
+### Motorcycle analysis
+
+For every detected motorcycle, Model 3 is used to determine helmet status.
+
+The application uses an expanded motorcycle/rider region so that the rider's
+head is included. Model 3 can also be evaluated on the original image as a
+fallback, with detections spatially associated with the corresponding
+motorcycle.
+
+Relevant Model 3 classes:
+
+```text
+WithHelmet
+WithoutHelmet
+```
+
+### Car analysis
+
+For every detected car, Model 2 analyzes the vehicle crop for seatbelt status.
+
+Relevant Model 2 classes:
+
+```text
+Seatbelt
+NoSeatbelt
+```
+
+### License-plate analysis
+
+License plates are processed independently for each detected vehicle.
+
+The application can use:
+
+- Model 4 license-plate detection
+- Model 3 `LisencePlate` detections
+- Multiple vehicle/plate views
+- EasyOCR for text recognition
+
+Plate results are reported as:
+
+```text
+Detected + OCR recognized
+Detected but OCR unreadable
+Not detected
 ```
 
 ---
 
-## Models
+## 🤖 Models
 
-| # | File | Task | Base Model | Classes | Epochs |
-|---|------|------|------------|---------|--------|
-| 1 | `model1_vehicle_detection.pt` | Multiclass vehicle detection | YOLOv8m | `car`, `motorcycle` (+ 15 others) | 80 |
-| 2 | `model2_seatbelt.pt` | Seatbelt detection | YOLOv8n | `Seatbelt`, `NoSeatbelt` | 60 |
-| 3 | `model3_helmet.pt` | Helmet detection + plate assist | YOLOv8m | `WithHelmet`, `WithoutHelmet`, `Motorcycle`, `LisencePlate` | 80 |
-| 4 | `model4_license_plate.pt` | License plate localization | YOLOv8n | `LisencePlate` | 80 |
+The project uses four existing YOLO model weights.
 
-All models are trained on Kaggle using GPU, exported as `.pt` weight files, and loaded at inference time via [Ultralytics](https://github.com/ultralytics/ultralytics).
+| Model | File | Purpose | Classes |
+|---|---|---|---|
+| Model 1 | `model1_vehicle_detection.pt` | Vehicle detection | `car`, `motorcycle` |
+| Model 2 | `model2_seatbelt.pt` | Seatbelt detection | `Seatbelt`, `NoSeatbelt` |
+| Model 3 | `model3_helmet.pt` | Motorcycle / helmet / plate analysis | `LisencePlate`, `Motorcycle`, `WithHelmet`, `WithoutHelmet` |
+| Model 4 | `model4_license_plate.pt` | License-plate detection | `LisencePlate` |
 
----
+### Model 1 — Vehicle Detection
 
-## Training Notebooks
+Detects:
 
-Each model has its own Kaggle training notebook:
+```text
+car
+motorcycle
+```
 
-| Notebook | Model Trained |
-|----------|--------------|
-| `Multiclass-Vehicle-Detection-Trained.ipynb` | Model 1 — Vehicle Detection |
-| `Seatbelt-Detection-Trained.ipynb` | Model 2 — Seatbelt Detection |
-| `Helmet-Detection-Trained.ipynb` | Model 3 — Helmet Detection |
-| `License-Plate-Detection-Trained.ipynb` | Model 4 — License Plate Detection |
+This model determines which downstream analysis should be performed.
 
-### Training Configuration
+### Model 2 — Seatbelt Detection
 
-**Model 1 — Vehicle Detection**
-- Dataset: `roadvision_blur` (HeteroTraffic Annotated Dataset, multi-class)
-- Split: 80 / 12 / 8 (train / val / test)
-- Augmentation: HSV jitter, horizontal flip, mosaic
+Detects:
 
-**Model 2 — Seatbelt Detection**
-- Dataset: `Cleaned_Dataset_Seatbelt_Detection`
-- Augmentation: Low mosaic (0.5) since seatbelt is a small region; scale, translate, copy-paste
+```text
+Seatbelt
+NoSeatbelt
+```
 
-**Model 3 — Helmet Detection**
-- Dataset: `helmet-detection-3`
-- Augmentation: Increased scale sensitivity for small head regions; mosaic 0.7, copy-paste
+It is used for detected cars.
 
-**Model 4 — License Plate Detection**
-- Dataset: `Number_Plate_Detection`
-- Augmentation: Conservative (plates rarely tilted); partial occlusion via erasing; low mosaic
+### Model 3 — Motorcycle / Helmet / Plate
 
----
+Detects:
 
-## App Features (`app.py`)
+```text
+LisencePlate
+Motorcycle
+WithHelmet
+WithoutHelmet
+```
 
-- **Image upload** — supports JPG, JPEG, PNG, BMP, WEBP
-- **Adjustable confidence thresholds** — individual sliders for each of the four models (sidebar)
-- **Motorcycle crop extension** — configurable upward extension (%) to capture rider + helmet above the detected vehicle box
-- **Annotated output image** — bounding boxes colour-coded by result (green = compliant, red = violation, orange = uncertain)
-- **Violation records** — per-violation cards showing vehicle type, offence, license plate text, and confidence scores for detection + OCR
-- **Compliant vehicle summary** — lists all vehicles with no detected violation
-- **Downloadable report** — exports a plain-text `.txt` violation report
+`WithHelmet` and `WithoutHelmet` are used for motorcycle helmet analysis.
 
-### Summary Metrics Displayed
+`LisencePlate` can also provide an additional license-plate detection source.
 
-| Metric | Description |
-|--------|-------------|
-| Vehicles Detected | Total cars + motorcycles found |
-| Violations Found | Count of helmet/seatbelt violations |
-| Compliant | Vehicles with no detected violation |
-| No Helmet | Motorcycle violations |
-| No Seatbelt | Car violations |
-| Inference Time | End-to-end pipeline duration (seconds) |
+### Model 4 — License Plate Detection
+
+Detects:
+
+```text
+LicensePlate
+```
+
+It is the dedicated license-plate detection model.
 
 ---
 
-## OCR Pipeline
+## 📊 Output
 
-License plate crops are enhanced before OCR:
-1. Grayscale conversion
-2. Upscaling (min 180px height)
-3. CLAHE contrast enhancement
-4. Otsu thresholding
-5. EasyOCR with alphanumeric allowlist (`A-Z 0-9 -`)
-6. Multi-result fusion (sorted left-to-right, mean confidence)
+For every accepted vehicle, the application provides information such as:
 
-For motorcycles, plates are sourced from both Model 3 (helmet model also detects plates) and Model 4 — the highest-confidence detection is used.
+```text
+Vehicle type
+Vehicle detection confidence
+Helmet status / seatbelt status
+Status confidence
+License-plate detection status
+License-plate model confidence
+Recognized plate text
+OCR confidence
+```
+
+The application also provides:
+
+- Annotated input image
+- Violation records
+- Compliant vehicle records
+- Vehicle-level analysis
+- Downloadable text report
+
+Example:
+
+```text
+Vehicle #1
+Type: Motorcycle
+Vehicle confidence: 0.86
+Helmet: WithoutHelmet
+Helmet confidence: 0.73
+Violation: No Helmet
+License plate: Detected
+OCR: XX12AB1234
+OCR confidence: 0.81
+```
 
 ---
 
-## Getting Started
+## 🛠️ Technology Stack
 
-### Prerequisites
+### Frontend / Application
+
+- Python
+- Streamlit
+
+### Object Detection
+
+- Ultralytics YOLO
+- YOLOv8-based trained weights
+
+### OCR
+
+- EasyOCR
+
+### Image Processing
+
+- OpenCV
+- NumPy
+- Pillow
+
+### Data / Utilities
+
+- Pandas
+- PyTorch
+
+---
+
+## 📋 Requirements
+
+Recommended environment:
+
+- Python **3.10 or 3.11**
+- 4 GB+ RAM
+- CPU supported
+- NVIDIA GPU optional
+- Internet connection during first EasyOCR/model dependency setup
+
+Install the Python dependencies from:
+
+```text
+requirements.txt
+```
+
+System packages required for deployment are listed in:
+
+```text
+packages.txt
+```
+
+---
+
+## 🚀 Installation
+
+### 1. Clone the repository
 
 ```bash
-pip install streamlit ultralytics easyocr opencv-python-headless Pillow numpy
+git clone https://github.com/Sunil-Yadav7/AI_TRAFFIC_POLICE.git
+cd AI_TRAFFIC_POLICE
 ```
 
-### Run Locally
+### 2. Create a virtual environment
 
-1. Clone the repository and place the four model `.pt` files in the root directory:
-   ```
-   model1_vehicle_detection.pt
-   model2_seatbelt.pt
-   model3_helmet.pt
-   model4_license_plate.pt
-   ```
+#### Windows
 
-2. Launch the app:
-   ```bash
-   streamlit run app.py
-   ```
-
-3. Open `http://localhost:8501` in your browser.
-
-### Streamlit Cloud Deployment
-
-The app is deployment-ready for Streamlit Cloud. Ensure `requirements.txt` includes:
-
+```bash
+python -m venv .venv
+.venv\Scripts\activate
 ```
-streamlit
-ultralytics
-easyocr
-opencv-python-headless
-Pillow
-numpy
+
+#### Linux / macOS
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+### 3. Upgrade pip
+
+```bash
+python -m pip install --upgrade pip
+```
+
+### 4. Install dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### 5. Verify model files
+
+The following model files must be available:
+
+```text
+model1_vehicle_detection.pt
+model2_seatbelt.pt
+model3_helmet.pt
+model4_license_plate.pt
+```
+
+The default project structure is:
+
+```text
+AI_TRAFFIC_POLICE/
+│
+├── app.py
+├── requirements.txt
+├── packages.txt
+│
+├── model1_vehicle_detection.pt
+├── model2_seatbelt.pt
+├── model3_helmet.pt
+└── model4_license_plate.pt
+```
+
+### 6. Start Streamlit
+
+```bash
+streamlit run app.py
+```
+
+Open the URL shown by Streamlit, normally:
+
+```text
+http://localhost:8501
 ```
 
 ---
 
-## Project Structure
+## 🖥️ Using the Application
 
+1. Start the Streamlit application.
+2. Upload a traffic image.
+3. Select the desired confidence thresholds in the sidebar.
+4. Start the analysis.
+5. Review the annotated image.
+6. Review the vehicle-by-vehicle analysis.
+7. Review any detected violations.
+8. Download the generated report if required.
+
+Supported image formats depend on the Streamlit image uploader and OpenCV
+decoder, including common formats such as:
+
+```text
+JPG
+JPEG
+PNG
+WEBP
+BMP
 ```
-TrafficGuard-AI/
-├── app.py                                      # Main Streamlit application
-├── model1_vehicle_detection.pt                 # YOLOv8 vehicle detection weights
-├── model2_seatbelt.pt                          # YOLOv8 seatbelt detection weights
-├── model3_helmet.pt                            # YOLOv8 helmet detection weights
-├── model4_license_plate.pt                     # YOLOv8 license plate detection weights
-├── Multiclass-Vehicle-Detection-Trained.ipynb  # Training notebook — Model 1
-├── Seatbelt-Detection-Trained.ipynb            # Training notebook — Model 2
-├── Helmet-Detection-Trained.ipynb              # Training notebook — Model 3
-├── License-Plate-Detection-Trained.ipynb       # Training notebook — Model 4
-└── requirements.txt                            # Python dependencies
+
+---
+
+## ⚙️ Configuration
+
+The application provides configurable confidence thresholds for the main
+stages.
+
+### Vehicle confidence
+
+Controls the minimum confidence for Model 1 vehicle detections.
+
+### Helmet confidence
+
+Controls the decision threshold for:
+
+```text
+WithHelmet
+WithoutHelmet
 ```
 
----
+The helmet model uses a lower internal detection threshold so small rider/head
+objects are not discarded prematurely.
 
-## Tech Stack
+### Seatbelt confidence
 
-| Component | Technology |
-|-----------|------------|
-| Web Framework | [Streamlit](https://streamlit.io/) |
-| Object Detection | [YOLOv8 (Ultralytics)](https://github.com/ultralytics/ultralytics) |
-| OCR | [EasyOCR](https://github.com/JaidedAI/EasyOCR) |
-| Image Processing | OpenCV, Pillow |
-| Training Platform | Kaggle (GPU) |
-| Deployment | Streamlit Cloud |
+Controls the minimum confidence for:
 
----
+```text
+Seatbelt
+NoSeatbelt
+```
 
-## Configuration (Sidebar)
+### Plate confidence
 
-| Parameter | Default | Range | Description |
-|-----------|---------|-------|-------------|
-| Vehicle confidence | 0.40 | 0.20–0.90 | Minimum score for vehicle detections |
-| Helmet confidence | 0.40 | 0.20–0.90 | Minimum score for helmet/no-helmet |
-| Seatbelt confidence | 0.40 | 0.20–0.90 | Minimum score for seatbelt/no-seatbelt |
-| Plate confidence | 0.35 | 0.15–0.90 | Minimum score for plate localization |
-| Moto crop extension | 60% | 20–120% | % of box height added above motorcycle to capture rider |
+Controls the minimum confidence for accepting a license-plate detection.
+
+### Motorcycle crop extension
+
+Controls how much additional image area is added above the detected motorcycle
+to include the rider's head and helmet.
 
 ---
 
-## License
+## 🔍 Confidence and Uncertain Results
 
-All datasets used for training are sourced from Kaggle and retain their respective licenses.
+The application distinguishes between:
+
+### Detected
+
+The model produced a prediction that passed the configured decision threshold.
+
+### Uncertain
+
+The relevant model did not produce a sufficiently confident status prediction.
+
+For example:
+
+```text
+Helmet Uncertain
+```
+
+does **not** mean:
+
+```text
+No Helmet
+```
+
+It means there is insufficient model evidence to make a reliable decision.
+
+Similarly:
+
+```text
+Plate Not Detected
+```
+
+is different from:
+
+```text
+Plate Detected — OCR Unreadable
+```
+
+This distinction prevents the application from treating missing model output as
+a confirmed violation.
 
 ---
 
-## Acknowledgements
+## 🔢 License Plate OCR
 
-- [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics) for the detection backbone
-- [EasyOCR](https://github.com/JaidedAI/EasyOCR) for plate text reading
-- Kaggle datasets: Seatbelt Detection Dataset, Helmet Detection Dataset, License Plate Detection Dataset
-- Mendeley Data: HeteroTraffic: Annotated Dataset for Multi-Class Vehicle Detection in Varied Illumination and Road Conditions
+When a license plate is detected:
+
+1. The plate region is cropped.
+2. The crop is preprocessed.
+3. The image is enlarged when appropriate.
+4. Contrast enhancement and thresholding can be applied.
+5. EasyOCR extracts text.
+6. OCR confidence is reported.
+
+Possible results include:
+
+```text
+Plate detected + text recognized
+Plate detected + OCR unreadable
+Plate not detected
+```
+
+OCR confidence should be interpreted as a model confidence measure, not as a
+guarantee that the recognized registration number is correct.
+
+---
+
+## 📚 Training Datasets
+
+The project's training notebooks reference the following Kaggle datasets:
+
+### Vehicle Detection
+
+[Vehicle Detection Dataset - Multiclass](https://www.kaggle.com/datasets/sunilyadav/vehicle-detection-dataset-multiclass)
+
+### Seatbelt Detection
+
+[Seatbelt Detection Dataset](https://www.kaggle.com/datasets/sunilyadav/seatbelt-detection-dataset)
+
+### Helmet Detection
+
+[Helmet Detection 3](https://www.kaggle.com/datasets/sunilyadav/helmet-detection-3)
+
+### License Plate Detection
+
+[License Plate Dataset](https://www.kaggle.com/datasets/sunilyadav/license-plate-dataset)
+
+The datasets themselves are not required to run the Streamlit application when
+the trained `.pt` weights are already available.
+
+Please check the current Kaggle pages for dataset ownership, licenses,
+attribution requirements, and redistribution restrictions before downloading
+or reusing the datasets.
+
+---
+
+## 📁 Project Structure
+
+```text
+AI_TRAFFIC_POLICE/
+│
+├── app.py
+├── README.md
+├── requirements.txt
+├── packages.txt
+├── .gitignore
+│
+├── model1_vehicle_detection.pt
+├── model2_seatbelt.pt
+├── model3_helmet.pt
+├── model4_license_plate.pt
+│
+├── Multiclass-Vehicle-Detection-Trained.ipynb
+├── Seatbelt-Detection-Trained.ipynb
+├── Helmet-Detection-Trained.ipynb
+├── License-Plate-Detection-Trained.ipynb
+│
+├── traffic_violation_pipeline.ipynb
+├── notebook1_vehicle_detection.ipynb
+├── notebook2_seatbelt.ipynb
+├── notebook3_helmet.ipynb
+└── notebook4_license_plate.ipynb
+```
+
+The notebooks contain the training and experimentation work. The Streamlit
+application is implemented in `app.py`.
+
+---
+
+## ☁️ Streamlit Cloud Deployment
+
+The project can be deployed using Streamlit Community Cloud.
+
+### Steps
+
+1. Push the repository to GitHub.
+2. Open Streamlit Community Cloud.
+3. Create a new application.
+4. Select the GitHub repository.
+5. Set the main file to:
+
+```text
+app.py
+```
+
+6. Deploy the application.
+
+The deployment uses:
+
+```text
+requirements.txt
+```
+
+for Python dependencies and:
+
+```text
+packages.txt
+```
+
+for required system packages.
+
+Because YOLO weights and OCR resources can be large, initial startup may take
+longer than a normal Streamlit application.
+
+---
+
+
+## ⚠️ Limitations
+
+This is a computer-vision research and demonstration system. It is not an
+enforcement-grade traffic system.
+
+Performance can be affected by:
+
+- Image resolution
+- Motion blur
+- Rain
+- Poor lighting
+- Occlusion
+- Camera angle
+- Vehicle distance
+- Small license plates
+- Unusual vehicle shapes
+- Rider/passenger visibility
+- Model training-domain differences
+
+The application can produce both false positives and false negatives.
+
+### Multiple riders
+
+The current helmet model contains:
+
+```text
+WithHelmet
+WithoutHelmet
+```
+
+but does not provide a dedicated person/occupant identity class.
+
+Therefore, helmet compliance is currently reported at the **motorcycle level**.
+The application should not be interpreted as providing a guaranteed individual
+helmet violation count for every rider or passenger.
+
+### License plates
+
+A detected plate may still produce incorrect OCR text. Plate text should be
+manually verified before being used for any real-world decision.
+
+---
+
+## 🔐 Privacy
+
+Traffic images may contain sensitive information such as:
+
+- Faces
+- License plate numbers
+- Vehicle information
+
+Do not upload or commit private or sensitive traffic images to a public
+repository.
+
+Use appropriate privacy, consent, data-protection, and retention practices when
+deploying the application.
+
+---
+
+
+
+## 🙏 Acknowledgements
+
+This project uses open-source technologies including:
+
+- [Ultralytics](https://github.com/ultralytics/ultralytics)
+- [EasyOCR](https://github.com/JaidedAI/EasyOCR)
+- [Streamlit](https://streamlit.io/)
+- [OpenCV](https://opencv.org/)
+- [PyTorch](https://pytorch.org/)
+- [Kaggle](https://www.kaggle.com/)
+
+---
+
